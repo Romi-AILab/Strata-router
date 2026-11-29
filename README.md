@@ -23,6 +23,7 @@ with a windowed watchdog. One command proves the whole repo:
 - [Quick start — router](#quick-start--router)
 - [Quick start — monitor](#quick-start--monitor)
 - [Configuration](#configuration)
+- [Keeping up to date](#keeping-up-to-date)
 - [How it works](#how-it-works)
 - [Testing](#testing)
 - [Limitations (honest list)](#limitations-honest-list)
@@ -81,6 +82,19 @@ is tabulated in
 Monitor's knobs live in `monitor/monitor.json` (template:
 [monitor.json.example](monitor/monitor.json.example)); machine-local files
 are git-ignored by design.
+
+## Keeping up to date
+
+One command, from inside your clone: double-click `!-update.bat`
+(Windows), run `./update.sh`, or `python update.py`. It fast-forwards
+the public line from `origin` and never touches your local settings
+(`router.json`, the keyrings, logs — untracked by design, and a
+fast-forward never touches untracked files). Edited tracked files, a
+diverged history, a detached HEAD, or an unreachable origin make it
+refuse with `NOTHING WAS CHANGED` and no changes to your files,
+commits, or branch — it never stashes, never creates a merge, never
+pushes, and never restarts a running router; loading the new
+code is a restart, and the restart is yours.
 
 ## How it works
 
@@ -161,6 +175,13 @@ Copyright 2026 Romi-AILab.
 程序」讀數的時刻),rmon 的檔案級零 POST 與終端限定零網頁教義都靠「分開」
 才成立。兩包唯一的縫是 `launch.py` 找到 router 目錄(`../router` 預設,
 舊的獨立 `strata-router` 姊妹目錄仍 fallback,`STRATA_ROUTER_DIR` 可覆寫)。
+
+**一鍵更新(v1.1.0)**:在 clone 裡 `!-update.bat`(雙擊)、`./update.sh` 或
+`python update.py`——快轉 origin 的公開線,**本地設定原封不動**(它們按設計
+本就 untracked,fast-forward 永不觸及)。任何它沒預料的狀態——改過追蹤檔、
+與 origin 分岔、detached HEAD、連不上 origin——一律 `NOTHING WAS CHANGED`
+拒辦,你的檔案、提交與分支零變動;它絕不替你 stash、建立合併、push 或
+重啟 router——載入新碼的重啟永遠是你的決定。
 
 **資安紅線(整個 repo 的結構性約束,`audit_package.py` 每次驗「擋著的事實」)**
 

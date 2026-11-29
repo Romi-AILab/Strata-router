@@ -62,6 +62,9 @@ EXPECTED_TRACKED = {
     "CHANGELOG.md",         # the public release ledger, opened by release-prep v1.0.0 (DV-R23: the gate met it before its whitelist did -- grown the same round the finding was booked)
     "audit_package.py",
     "run_all_tests.py",
+    "update.py",            # one-key repo update (v1.1.0/DV-R27: the safe pull -- ff-only, fail-closed by state, settings and running routers never touched)
+    "!-update.bat",         # its Windows double-click (ASCII+CRLF, mirrors !-start.bat house law; .gitattributes pins eol)
+    "update.sh",            # its POSIX wrapper (LF; .gitattributes pins eol; exec bit set in the index at add time -- NTFS cannot carry it in the worktree)
     ".github/pull_request_template.md",
     ".github/ISSUE_TEMPLATE/problem-report.md",
     ".github/workflows/tests.yml",   # CI runs exactly these gate commands

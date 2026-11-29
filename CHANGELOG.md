@@ -5,6 +5,43 @@ internal review ROUND and `DV-fixNN` names the commit that lands that
 round's harvest -- neither is ever a release version, and rehearsals of a
 release never get a tag.
 
+## v1.1.0 -- 2026-11-29
+
+One new capability: keep your clone current with one click.
+`!-update.bat` (Windows double-click), `update.sh`, or
+`python update.py` fast-forward the public line from origin and leave
+everything local exactly where it was. Nothing else changes -- no API,
+no config, drop-in from v1.0.1.
+
+- How the promise is kept. Your local settings (`router.json`, the
+  keyrings, logs, `monitor.json`) are untracked by design, and a
+  fast-forward never touches untracked files -- so "local settings
+  preserved" is git law, not a feature. What the tool adds is honesty
+  about every state it does not predict: edited tracked files, a
+  history that diverged from origin, a detached HEAD, a branch that
+  tracks something else, or an unreachable origin all abort with
+  `NOTHING WAS CHANGED` and no changes to your files, commits, or
+  branch. It never stashes, never creates a merge, never pushes,
+  never force-overwrites an untracked file, and never restarts a
+  running router -- loading new code is a restart, and a restart is
+  the operator's decision. On success it reports `v 1.0.1 -> v 1.1.0`
+  (the number read from git's own object store, not a working-file
+  guess) and how many files moved.
+- The locks (657 -> 667 checks). The suite runs the real tool inside
+  throwaway repo pairs over file-path remotes -- no network, no ports,
+  the repo itself never operated on. An update lands new files and
+  reports the bump; the settings that sat in the clone BEFORE the
+  update come out byte-identical AFTER it; every refusal state names
+  itself and moves nothing; a dead far end is an environment fact
+  (its own exit code), not a repo defect -- including a fetch that
+  neither answers nor fails inside its bound, which is reported as
+  that same environment fact, bounded and named, never a traceback;
+  a detached HEAD is refused its update; the double-click wrappers
+  are graded by the same structural rules as the root launcher --
+  rem/echo fakes do not count; and the timeout shield is itself
+  locked by an in-process unit that fires the bound without burning
+  180 seconds of real waiting.
+
 ## v1.0.1 -- 2026-11-26
 
 Compatibility and correctness fixes. Anyone running the router on a

@@ -30,6 +30,8 @@ import logging
 import os
 import select
 import socket
+import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -3745,7 +3747,7 @@ def main():
         _ver = subprocess.run([sys.executable, ROUTER, "--version"], capture_output=True,
                               text=True, timeout=30).stdout.strip()
         check("S9: --version speaks the shipped release (the bump is the release note's first line)",
-              _ver == "1.0.1", _ver)
+              _ver == "1.1.0", _ver)
         _TERMS = ("sticky_hits", "new_placements", "migrations", "pinned", "last_resort",
                   "overflow_placements", "overflow_rollbacks", "overflow_fizzles",
                   "overflow_evictions", "operator_cancelled", "passthrough_gets",
@@ -8221,6 +8223,434 @@ def main():
               and _h34e.headers.get("Host") is None,
               "ok=%s headers=%r host=%r" % (_ok34e, type(_h34e.headers).__name__,
                                             _h34e.headers.get("Host")))
+
+        # ---- S35: DV-R27 -- one-key repo update (v1.1.0). The owner
+        # promise: a friend double-clicks in their clone and gets the
+        # public line with their local settings EXACTLY as left. That is
+        # git law (a fast-forward never touches untracked files, and every
+        # local setting of this product is untracked BY DESIGN) PLUS the
+        # tool's law: every state it did not predict aborts with NOTHING
+        # WAS CHANGED. These locks run the REAL root update.py inside
+        # throwaway upstream+clone pairs over FILE-PATH remotes -- zero
+        # network, zero ports, and this repo itself is never operated on
+        # (the fixtures only READ the tool's bytes to copy them). The tool
+        # is COPIED into each clone so its script-dir anchor law is what
+        # runs, not a flag escape hatch. Exit codes are law: 0 updated /
+        # up to date, 1 refused, 2 environment.
+        print("S35) DV-R27: one-key update -- the safe pull graded end to end: fast-forward only, every predicted refusal prints NOTHING WAS CHANGED (an unpredicted mid-way stop prints git's own words instead), local settings proven byte-untouched on the very run that updated, and the double-click wrappers graded by the root-entry doctrine (fakes do not count)")
+        _ROOT35 = os.path.abspath(os.path.join(HERE, os.pardir))
+        _TOOL35 = os.path.join(_ROOT35, "update.py")
+        _LA35 = ("S35/A: a clean repo one-key update fast-forwards -- rc 0, the run itself says v 1.0.0 -> v 1.0.1 (VERSION read from git's object store, not a working-file guess), the stub on disk reads 1.0.1, and the upstream's brand-new file landed -- the whole double-click promise in one line (fixtures run the REAL root tool by copy, file-path remotes only: zero network, zero ports, zero git operations on this repo)")
+        _LB35 = ("S35/B: THE owner promise, byte-exact -- router.json, the keyring, monitor.json and the log that sat in the clone BEFORE the update are byte-identical AFTER it: local settings are untracked by design and a fast-forward never touches untracked files, so the tool's sentence about it is git law, and this lock proves it on bytes in the same run as S35/A, not in prose")
+        _LC35 = ("S35/C: edited TRACKED files refuse the update -- rc 1, the refusal NAMES the dirty paths (a count without names certifies nothing), HEAD never moved, and the user's edit bytes are still there untouched: the tool never stashes, never creates a merge, never overwrites work, and points at git add/restore as the user's own call")
+        _LD35 = ("S35/D: a divergence refuses too -- local commit AND a newer upstream commit: rc 1, the run names the divergence, HEAD stays on the local commit, the stub on disk never half-merged: merging diverged history is a decision, and decisions belong to the human who made the local commit")
+        _LE35 = ("S35/E: already-current answers rc 0 and says 'up to date' without moving HEAD a byte -- the one-click must be safe to double-click twice, and a no-op that lies (or errors) teaches the user to fear the button")
+        _LF35 = ("S35/F: an unreachable origin (the far-end folder gone post-clone) is environment, not refusal: rc 2, 'could not reach origin' by name, git's own tail surfaced, HEAD unmoved -- offline is a fact of the day, never a repo defect, and nothing was fetched to half-land")
+        _LG35 = ("S35/G: a detached HEAD refuses -- rc 1, 'detached' named, nothing moved: you are browsing history, and an update that switches branches under a detached HEAD loses your seat")
+        _LW35 = ("S35/W: the double-click wrappers themselves are graded, read-only on the real repo root -- update.py exists, pure-ASCII, ast-parses; !-update.bat is ASCII+CRLF with an EXECUTABLE line running an interpreter on update.py (rem/echo/@-fakes do not count, the check_root_entry doctrine); update.sh references update.py with LF endings -- the !-start.bat house law applied to the new entry (R1-A/F4: cp950 does not forgive)")
+
+        def _g35(cwd, *args, timeout=60):
+            # every fixture git verb carries its own identity: commits in
+            # a throwaway repo must never borrow the machine's user config
+            return subprocess.run(
+                ["git", "-c", "user.name=strata-smoke", "-c",
+                 "user.email=smoke@localhost.invalid", "-C", cwd]
+                + list(args),
+                capture_output=True, text=True, timeout=timeout,
+                encoding="utf-8", errors="replace")
+
+        def _mk35(tag):
+            # upstream + clone pair over a file-path remote. The fixture
+            # .gitignore ships the same DESIGN the real repo ships: local
+            # settings are untracked; the stub router.py carries a VERSION
+            # line the tool can report.
+            base = tempfile.mkdtemp(prefix="strata-up35-" + tag + "-")
+            up = os.path.join(base, "up")
+            us = os.path.join(base, "us")
+            os.makedirs(os.path.join(up, "router"))
+            with open(os.path.join(up, ".gitignore"), "w", encoding="utf-8") as _f35g:
+                _f35g.write("router.json\n*.keys.json\n*.log\nmonitor.json\n")
+            with open(os.path.join(up, "router", "router.py"), "w", encoding="utf-8") as _f35r:
+                _f35r.write('VERSION = "1.0.0"\n')
+            _g35(up, "init", "-q", "-b", "main")
+            _g35(up, "add", "-A")
+            _g35(up, "commit", "-q", "-m", "stub v1.0.0")
+            _g35(base, "clone", "-q", up, us, timeout=120)
+            shutil.copy(_TOOL35, os.path.join(us, "update.py"))
+            return base, up, us
+
+        def _up_move35(up):
+            # upstream releases v1.0.1: a version bump AND a brand-new file
+            # -- a fast-forward must land new files, not just edits
+            with open(os.path.join(up, "router", "router.py"), "w", encoding="utf-8") as _f35r:
+                _f35r.write('VERSION = "1.0.1"\n')
+            with open(os.path.join(up, "router", "NEW35.md"), "w", encoding="utf-8") as _f35n:
+                _f35n.write("landed by fast-forward\n")
+            _g35(up, "add", "-A")
+            _g35(up, "commit", "-q", "-m", "stub v1.0.1")
+
+        def _run35(us, timeout=150):
+            # the tool under test, on the suite's own interpreter (the era
+            # pair runs it too: 3.13.17 skip-era and 3.12.10 pre-era, and
+            # CI's 3.8 floor)
+            return subprocess.run(
+                [sys.executable, "-I", "-X", "utf8", "update.py"],
+                cwd=us, capture_output=True, text=True, timeout=timeout,
+                encoding="utf-8", errors="replace")
+
+        def _sha35(us):
+            return _g35(us, "rev-parse", "HEAD").stdout.strip()
+
+        def _stub35(us):
+            with open(os.path.join(us, "router", "router.py"), encoding="utf-8") as _f35s:
+                return _f35s.read()
+
+        def _rm35(path):
+            # git's pack objects are BORN read-only -- a plain rmtree dies
+            # on Windows with Access Denied (the rehearsal caught this
+            # before any burn, 2026-11-28: a fixture that cannot clean up
+            # is a fixture that lies on the next run). Version-neutral
+            # unprotect: 3.8 knows only onerror, 3.12+ onexc -- so no
+            # callback at all, just chmod the ground before removing it.
+            for _rw35, _d35, _f35 in os.walk(path):
+                for _n35 in _d35 + _f35:
+                    try:
+                        os.chmod(os.path.join(_rw35, _n35), 0o777)
+                    except OSError:
+                        pass
+            shutil.rmtree(path, ignore_errors=True)
+
+        # -- A + B: one fixture, the update AND the preserved-bytes proof
+        _b35ab = ""
+        try:
+            _b35ab, _u35ab, _us35ab = _mk35("ab")
+            _sent35 = {"router/router.json": b'{"keep": "A1-lan"}',
+                       "router/router.keys.json": b'{"keys": ["A2-ring"]}',
+                       "monitor/monitor.json": b'{"keep": "A3-panel"}',
+                       "router/router.log": b"A4-log-tail"}
+            for _rel35, _raw35 in _sent35.items():
+                _p35 = os.path.join(_us35ab, *_rel35.split("/"))
+                os.makedirs(os.path.dirname(_p35), exist_ok=True)
+                with open(_p35, "wb") as _f35k:
+                    _f35k.write(_raw35)
+            _sha_pre35 = _sha35(_us35ab)
+            _up_move35(_u35ab)
+            _r35a = _run35(_us35ab)
+            check(_LA35,
+                  _r35a.returncode == 0
+                  and "v 1.0.0 -> v 1.0.1" in _r35a.stdout
+                  and 'VERSION = "1.0.1"' in _stub35(_us35ab)
+                  and os.path.isfile(os.path.join(_us35ab, "router", "NEW35.md")),
+                  "rc=%d out=%r err=%r" % (_r35a.returncode, _r35a.stdout[-300:],
+                                           _r35a.stderr[-200:]))
+            _bad35b = ""
+            for _rel35, _raw35 in _sent35.items():
+                _p35 = os.path.join(_us35ab, *_rel35.split("/"))
+                try:
+                    with open(_p35, "rb") as _f35k:
+                        if _f35k.read() != _raw35:
+                            _bad35b = "%s bytes changed" % _rel35
+                            break
+                except OSError as _e35k:
+                    _bad35b = "%s unreadable: %s" % (_rel35, _e35k)
+                    break
+            check(_LB35, _bad35b == "" and _sha35(_us35ab) != _sha_pre35,
+                  _bad35b or "sentinels intact, HEAD moved as A says")
+        except Exception as _e35ab:
+            check(_LA35, False, "fixture died: %r" % (_e35ab,))
+            check(_LB35, False, "shared fixture died: %r" % (_e35ab,))
+        finally:
+            if _b35ab:
+                _rm35(_b35ab)
+
+        # -- C: dirty tracked file
+        _b35c = ""
+        try:
+            _b35c, _u35c, _us35c = _mk35("c")
+            _up_move35(_u35c)          # a pull WOULD be possible: the
+            with open(os.path.join(_us35c, "router", "router.py"), "a",   # refusal is about the dirt
+                      encoding="utf-8") as _f35c:
+                _f35c.write("# my work, keep it\n")
+            _sha35c = _sha35(_us35c)
+            _r35c = _run35(_us35c)
+            check(_LC35,
+                  _r35c.returncode == 1
+                  and "router/router.py" in _r35c.stdout
+                  and "NOTHING WAS CHANGED" in _r35c.stdout
+                  and _sha35(_us35c) == _sha35c
+                  and "# my work, keep it" in _stub35(_us35c),
+                  "rc=%d out=%r" % (_r35c.returncode, _r35c.stdout[-300:]))
+        except Exception as _e35c:
+            check(_LC35, False, "fixture died: %r" % (_e35c,))
+        finally:
+            if _b35c:
+                _rm35(_b35c)
+
+        # -- D: diverged history
+        _b35d = ""
+        try:
+            _b35d, _u35d, _us35d = _mk35("d")
+            _up_move35(_u35d)
+            with open(os.path.join(_us35d, "local35.txt"), "w", encoding="utf-8") as _f35d:
+                _f35d.write("my commit\n")
+            _g35(_us35d, "add", "-A")
+            _g35(_us35d, "commit", "-q", "-m", "my local commit")
+            _sha35d = _sha35(_us35d)
+            _r35d = _run35(_us35d)
+            check(_LD35,
+                  _r35d.returncode == 1
+                  and "diverg" in _r35d.stdout.lower()
+                  and "NOTHING WAS CHANGED" in _r35d.stdout
+                  and _sha35(_us35d) == _sha35d
+                  and 'VERSION = "1.0.0"' in _stub35(_us35d),
+                  "rc=%d out=%r" % (_r35d.returncode, _r35d.stdout[-300:]))
+        except Exception as _e35d:
+            check(_LD35, False, "fixture died: %r" % (_e35d,))
+        finally:
+            if _b35d:
+                _rm35(_b35d)
+
+        # -- E: already up to date (double-click twice, it lies neither time)
+        _b35e = ""
+        try:
+            _b35e, _u35e, _us35e = _mk35("e")
+            _sha35e = _sha35(_us35e)
+            _r35e = _run35(_us35e)
+            check(_LE35,
+                  _r35e.returncode == 0 and "up to date" in _r35e.stdout
+                  and _sha35(_us35e) == _sha35e,
+                  "rc=%d out=%r" % (_r35e.returncode, _r35e.stdout[-300:]))
+        except Exception as _e35e:
+            check(_LE35, False, "fixture died: %r" % (_e35e,))
+        finally:
+            if _b35e:
+                _rm35(_b35e)
+
+        # -- F: origin unreachable (environment, rc 2 by law)
+        _b35f = ""
+        try:
+            _b35f, _u35f, _us35f = _mk35("f")
+            _rm35(_u35f)
+            if os.path.isdir(_u35f):
+                raise RuntimeError("far end refused to disappear -- the "
+                                   "unreachable shape was not actually built")
+            _sha35f = _sha35(_us35f)
+            _r35f = _run35(_us35f)
+            check(_LF35,
+                  _r35f.returncode == 2
+                  and "could not reach origin" in _r35f.stdout
+                  and "NOTHING WAS CHANGED" in _r35f.stdout
+                  and _sha35(_us35f) == _sha35f,
+                  "rc=%d out=%r" % (_r35f.returncode, _r35f.stdout[-300:]))
+        except Exception as _e35f:
+            check(_LF35, False, "fixture died: %r" % (_e35f,))
+        finally:
+            if _b35f:
+                _rm35(_b35f)
+
+        # -- G: detached HEAD
+        _b35g = ""
+        try:
+            _b35g, _u35g, _us35g = _mk35("g")
+            _up_move35(_u35g)
+            _g35(_us35g, "checkout", "-q", "--detach")
+            _sha35g = _sha35(_us35g)
+            _r35g = _run35(_us35g)
+            check(_LG35,
+                  _r35g.returncode == 1
+                  and "detached" in _r35g.stdout
+                  and "NOTHING WAS CHANGED" in _r35g.stdout
+                  and _sha35(_us35g) == _sha35g,
+                  "rc=%d out=%r" % (_r35g.returncode, _r35g.stdout[-300:]))
+        except Exception as _e35g:
+            check(_LG35, False, "fixture died: %r" % (_e35g,))
+        finally:
+            if _b35g:
+                _rm35(_b35g)
+
+        # -- W: the real repo root, read-only: the wrappers that carry the
+        # double-click are code that prints verdicts, and cmd parses them
+        try:
+            _raw35u = open(_TOOL35, "rb").read()
+            _ok35py = True
+            try:
+                ast.parse(_raw35u.decode("ascii"))
+            except Exception:
+                _ok35py = False
+            _raw35b = open(os.path.join(_ROOT35, "!-update.bat"), "rb").read()
+            _raw35s = open(os.path.join(_ROOT35, "update.sh"), "rb").read()
+            _int35 = re.compile(r"(?:^|[\s(<])(?:python(?:\.exe)?|py)(?:[\s)>]|$)")
+            _exe35 = []
+            for _ln35 in _raw35b.decode("ascii", "replace").splitlines():
+                _s35 = _ln35.strip()
+                if _s35.startswith("@"):
+                    _s35 = _s35[1:].strip()   # '@' mutes echo; the rest really runs
+                _low35 = _s35.lower()
+                if (not _s35 or _low35.startswith("::")
+                        or _low35.startswith("rem ") or _low35.startswith("echo")):
+                    continue
+                _exe35.append(_low35)
+            check(_LW35,
+                  all(_b35 <= 127 for _b35 in _raw35u) and _ok35py
+                  and all(_b35 <= 127 for _b35 in _raw35b)
+                  and b"\r\n" in _raw35b
+                  and b"\n" not in _raw35b.replace(b"\r\n", b"")
+                  and any("update.py" in _s35x and _int35.search(_s35x) for _s35x in _exe35)
+                  and b"update.py" in _raw35s and b"\r" not in _raw35s,
+                  "py_ascii=%s parses=%s bat_ascii=%s bat_crlf=%s bat_exec=%s sh=%s" % (
+                      all(_b35 <= 127 for _b35 in _raw35u), _ok35py,
+                      all(_b35 <= 127 for _b35 in _raw35b),
+                      b"\r\n" in _raw35b and b"\n" not in _raw35b.replace(b"\r\n", b""),
+                      any("update.py" in _s35x and _int35.search(_s35x) for _s35x in _exe35),
+                      b"update.py" in _raw35s and b"\r" not in _raw35s))
+        except Exception as _e35w:
+            check(_LW35, False, "root surface unreadable: %r" % (_e35w,))
+
+        # -- U1: the timeout shield, in-process (L1b-P2-1/OBS-5 +
+        # C-R1 + C-R2). The wedge was the one friend-reachable state
+        # that broke the tool's printed exit law: an uncaught
+        # TimeoutExpired -- traceback and exit 1 where the law promised
+        # an environment sentence. C-R1 is the second layer: killing
+        # git does not close pipes its transport tree INHERITED (a
+        # GIT_SSH_COMMAND wrapper .bat -- the everyday Windows
+        # proxy-chain shape), and a killed child's open pipes make
+        # communicate() wait forever: the bound must bound WALL TIME.
+        # C-R2 is the third: the FIRST teaching of this path closed
+        # our pipe ends after the grace, and that close was ITSELF the
+        # wedge -- an in-process stack capture (terminal context)
+        # caught main blocked forever at exactly that line: Windows
+        # does not complete CloseHandle on a handle whose abandoned
+        # reader thread still has a synchronous read pending, while an
+        # orphan holds the far end; every sandbox context released the
+        # handle and hid it. The fake below once faithfully TAUGHT the
+        # old law (its comment praised the close); it now teaches the
+        # measured one: communicate(timeout) raises what python raises
+        # when the bound fires; kill() is recorded; the grace
+        # communicate raises AGAIN carrying partial text. Assert:
+        # synthesized rc 124, the named tail, kill called, the salvage
+        # present, close NEVER called on the abandoned ends, the dead
+        # child reaped via the process handle (poll), wall time
+        # bounded. Milliseconds, zero git, zero ports; the real wedges
+        # stay the council's sealed evidence.
+        _LU35 = ("S35/U1: the timeout shield -- a git verb that neither answers nor fails inside its bound is SYNTHESIZED into the named failed result (rc 124, stderr says it timed out and the repo was not touched), never a propagating TimeoutExpired; and when the killed child's pipes stay open (transport tree inherited them -- C-R1), the tool takes its grace seconds and WALKS AWAY: partial output salvaged, the abandoned pipe ends left ALONE (close never called -- C-R2's stack capture caught main blocked forever at exactly the old close: a stranger's pending read, not this tool's cleanup, owned its wall time), the killed child reaped on the process handle (poll, kernel-bounded), wall time bounded by the tool and never by a stranger's lifetime (L1b-P2-1 measured the raw wedge at 180.6 s; C-R1 measured the pipe-holder past 240 s; C-R2 measured the close-wedge past 223 s; zero git, zero ports, in-process)")
+        try:
+            import importlib.util as _ilu35
+            _spec35u = _ilu35.spec_from_file_location("_upd35u", _TOOL35)
+            _mod35u = _ilu35.module_from_spec(_spec35u)
+            _spec35u.loader.exec_module(_mod35u)
+            _real35sub = _mod35u.subprocess
+
+            class _Holder35(object):
+                """one pipe end of a transport that inherited it"""
+
+                def __init__(self):
+                    self.was_closed = False
+
+                def close(self):
+                    self.was_closed = True
+
+            class _Proc35(object):
+                """fake Popen child: first communicate(timeout=) is the
+                wedge; kill() records; the grace communicate is the
+                pipe-holder -- raises AGAIN with partial text aboard"""
+
+                def __init__(self, cmd):
+                    self.cmd = cmd
+                    self.killed = False
+                    self.polled = False
+                    # faithful to the REAL Popen interface (rehearsal
+                    # lineage: a fake naming its pipes otherwise made
+                    # the unit swallow an AttributeError and grade a
+                    # lie); the ends are witnesses for the NEVER-CLOSE
+                    # law -- the old comment here praised _git for
+                    # closing them, and C-R2 proved that close is the
+                    # wedge the fake must now forbid
+                    self.stdout = _Holder35()
+                    self.stderr = _Holder35()
+                    self._n35 = 0
+
+                def communicate(self, timeout=None):
+                    self._n35 += 1
+                    if self._n35 == 1:
+                        raise subprocess.TimeoutExpired(self.cmd, timeout)
+                    _late35 = subprocess.TimeoutExpired(self.cmd, timeout)
+                    _late35.stdout = "partial git noise"
+                    _late35.stderr = "partial git tail"
+                    raise _late35
+
+                def kill(self):
+                    self.killed = True
+
+                def poll(self):
+                    # the C-R2 reap: wait on the PROCESS handle only
+                    # -- kernel-bounded, immune to whoever holds a pipe
+                    self.polled = True
+                    return 1
+
+            class _Wedge35(object):
+                """Proxy over the REAL subprocess module: the exception,
+                result and PIPE identities are the real ones (rehearsal
+                lineage: a bare stand-in makes _git's own clause lookups
+                die); Popen is the fake child; run() stays real."""
+                TimeoutExpired = subprocess.TimeoutExpired
+                CompletedProcess = subprocess.CompletedProcess
+                PIPE = subprocess.PIPE
+
+                def __init__(self, proc):
+                    self._proc = proc
+
+                def Popen(self, *a, **kw):
+                    return self._proc
+
+                def run(self, *a, **kw):
+                    return subprocess.run(*a, **kw)
+
+            _proc35 = _Proc35(["git", "-C", "_t35", "fetch"])
+            _mod35u.subprocess = _Wedge35(_proc35)
+            _t035 = time.monotonic()
+            try:
+                _res35u = _mod35u._git("fetch", "origin", "main",
+                                       timeout=0.5)
+                _dt35 = time.monotonic() - _t035
+                _shield35 = (
+                    getattr(_res35u, "returncode", None) == 124
+                    and "timed out"
+                    in (getattr(_res35u, "stderr", "") or "")
+                    and _proc35.killed
+                    and "partial git tail" in _res35u.stderr
+                    and not _proc35.stdout.was_closed
+                    and not _proc35.stderr.was_closed
+                    and _proc35.polled
+                    and _dt35 < 60)
+            finally:
+                _mod35u.subprocess = _real35sub
+            check(_LU35, _shield35,
+                  "shield dt=%.2fs result=%r" % (_dt35, _res35u))
+        except Exception as _e35u:
+            check(_LU35, False, "unit died: %r" % (_e35u,))
+
+        # -- X: the never-close law pinned in the SOURCE (C-R2). The
+        # stack capture (terminal context, sealed evidence) caught
+        # main blocked forever at the abandon path's own pipe close:
+        # Windows does not complete CloseHandle while an orphan-backed
+        # synchronous read is pending on the handle, and every sandbox
+        # context released the handle and hid it. U1 teaches the
+        # behavior; this lock BANS the shape whole-file, fragments
+        # assembled at runtime so neither the lock nor any future
+        # comment can trip it by naming it (the CI-2 doctrine, applied
+        # one file over) -- a law that lives only inside one test's
+        # assertions is a law the next "tidy" refactor re-adds.
+        _LX35 = ("S35/X: update.py carries neither end-close shape anywhere in its source (banned whole-file by runtime-assembled fragments, CI-2's doctrine) -- C-R2's stack capture PROVED that closing an abandoned pipe is itself the wedge (main blocked at exactly that line, terminal context, every sandbox context hiding it), and the never-close law must survive any future 'tidy' cleanup, not live only inside U1's assertions")
+        try:
+            _src35x = open(_TOOL35, "rb").read().decode("utf-8",
+                                                        "replace")
+            _ban35x = ["." + "stdout" + ".close" + "(",
+                       "." + "stderr" + ".close" + "("]
+            _hits35x = [b for b in _ban35x if b in _src35x]
+            check(_LX35, not _hits35x,
+                  "end-close shapes present: %r" % (_hits35x,))
+        except Exception as _e35x:
+            check(_LX35, False, "source scan died: %r" % (_e35x,))
 
         # ---- A3: the Tests line, lexical (the footer IS the README's number)
         _ft25 = _rd.split("python smoke_test.py")[-1]
