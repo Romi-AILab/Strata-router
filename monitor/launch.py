@@ -152,7 +152,8 @@ def _pid_matches_posix(rec):
 
 def _port_owner_posix(port):
     """TCP LISTEN 持有者 pid -- lsof 唯讀 kernel 表(零 connect、零 bind);
-    查無/lsof 缺席/任何異常 -> None(由 do_start「證明不了就不寫血統」承接)。"""
+    查無/lsof 缺席/任何異常 -> None(由 do_start「證明不了就不寫血統」承接)。
+    單發語:本函數只問一次;相信「查無」前的有界重探在孿生外層。"""
     try:
         r = subprocess.run(["lsof", "-nP", "-iTCP:%d" % int(port), "-sTCP:LISTEN", "-t"],
                            capture_output=True, text=True, timeout=10)
@@ -163,6 +164,28 @@ def _port_owner_posix(port):
         return None
     except Exception:
         return None
+
+
+# DV-R31 收尾紅(CI run #22,Apple 冷 runner):lsof 是 shell-out 型探詢,會間歇
+# 假陰性 -- 同一條鏈裡蓋檔門已用本原語驗出 1596 並落了血統檔,數秒後同函數再問
+# 回 None(封存 D:/strata-r31-wsl/run22_monitor_macos.log;同 run 早 1.3s
+# kernel_fact 綠,二進制與權限俱好)。假陰性一次 = 對活聽端口喊「查無埠主」、
+# 守活重啟被判失敗。律:shell-out 型 kernel 探詢在相信「查無」之前必須有界重探。
+_OWNER_POSIX_TRIES = 3      # 3 發封頂:無界重探=凍拍的幫凶;相信查無前最多再問兩次
+_OWNER_POSIX_GAP = 0.6      # 最壞尾額 = 3*timeout(10s)+2*GAP ≈ 31.2s,仍在等待窗內
+
+
+def _port_owner_posix_bounded(port):
+    """POSIX 支的有界探詢:探到即回;全數查無 -> None(D''2 保守方向原樣不動,
+    重探只把「假陰性」轉成事實,永不造真)。NT 支不走這裡:GetExtendedTcpTable
+    是 syscall,零進程啟動、零 kmem 競窗,單發即事實。"""
+    for i in range(_OWNER_POSIX_TRIES):
+        got = _port_owner_posix(port)
+        if got is not None:
+            return got
+        if i + 1 < _OWNER_POSIX_TRIES:
+            time.sleep(_OWNER_POSIX_GAP)
+    return None
 
 
 def _popen_detach_kwargs():
@@ -500,9 +523,10 @@ def port_owner_pid(port, _af_inet=2, _tbl_owner_all=3, _listen=2):
     """port 的 TCP LISTEN 持有者 pid -- kernel 事實,蓋檔唯一 oracle(D8'')。
     GetExtendedTcpTable 唯讀列舉:零 connect、零 bind;查無/任何異常 -> None。
     (時間窗啟發式已被 round-2 面 F PoC 推翻:輸家 import 慢一點照樣 clobber,
-    唯有埠主身分是零競態的;探針實證 owner==self 於自 bind 的 93xx 回真值。)"""
+    唯有埠主身分是零競態的;探針實證 owner==self 於自 bind 的 93xx 回真值。)
+    posix 支走有界重探孿生(shell-out 假陰性,DV-R31 run #22);NT 支單發不動。"""
     if not ON_NT:
-        return _port_owner_posix(port)
+        return _port_owner_posix_bounded(port)
     try:
         class _Row(ctypes.Structure):
             _fields_ = [("state", ctypes.c_uint32), ("laddr", ctypes.c_uint32),

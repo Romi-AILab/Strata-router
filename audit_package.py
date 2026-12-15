@@ -147,6 +147,9 @@ _LEDGER_STEMS = frozenset({
     "ws-v1219-DV-R9-council-r9c2_variants-401ea0a",
     "ws-v1219-DV-R10-council-r10a",
     "ws-v1219-DV-R11-council-r11a",
+    # DV-R31 closing batch: the canary lock cites this round's adjudication
+    # doc by its exact ledger name (verdict-of-record for the run #22 red).
+    "ws-v120-DV-R31-adjudication",
 })
 # Tailscale MagicDNS hostnames identify a real machine even with no IP in
 # sight. The shipped example host uses the reserved ".tsnet.invalid" shape

@@ -41,7 +41,17 @@ needs. No config migration: drop-in from v1.1.0.
   a verdict instead of "not yet", a 20.44 s real chain inside a 20 s
   cap, a mocked subprocess blinding a ps-oracle's own eyes), the seventh
   exposed one structural seam asymmetry in the monitor's pid adapters,
-  repaired at the seam with zero behavior change. With those fixed by
+  repaired at the seam with zero behavior change. The re-run after those
+  fixes (CI #22) left exactly one red -- and only Apple hardware could
+  speak it: the monitor's kernel-owner probe, a shell-out rather than a
+  syscall, answered "no listener" seconds after that very same probe had
+  stamped that listener's pid into the pidfile of the restart chain
+  around it. Absence is now believed only after a bounded re-probe
+  (three tries, 600 ms apart; still fail-closed -- a real empty port
+  says empty, it just takes the probe a moment to be sure); the Windows
+  oracle is a syscall and stays single-shot. The same run exposed a tail
+  runtime cap speaking Windows units on a runner whose front leg alone
+  measured 20.44 s; caps now name their platform. With those fixed by
   platform, both full suites ran green on real POSIX hardware locally
   for the first time, on exactly this code -- and lab listeners now
   retire shutdown-before-close, the difference between a free port and
@@ -167,7 +177,7 @@ failover/recovery/migration event lines.
 - The locks (667 -> 704 router checks on Windows; 702 off Windows --
   two locks are Windows-only by construction and the count lock names
   them, so the README number is a stated platform caliber, not an
-  assumption; monitor suite 247 -> 301). S36
+  assumption; monitor suite 247 -> 304). S36
   pins the eleven affinity/failover laws in-process (lane keying, the
   weight arithmetic that makes steering not luck, migrate/sticky/
   avoid/degrade/last-resort); S37's rows test the live leg -- the

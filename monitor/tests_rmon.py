@@ -1448,6 +1448,73 @@ class TestPosixOracles(unittest.TestCase):         # DV-R28/F1:posix 孿生的�
             p.wait(timeout=10)
 
 
+class TestPortOwnerProbeBounded(unittest.TestCase):
+    """DV-R31 收尾紅(run #22,封存 D:/strata-r31-wsl/run22_monitor_macos.log):
+    POSIX 埠主探針是單發 shell-out,Apple 冷 runner 上會間歇假陰性——同一條鏈裡
+    蓋檔門(:981)的 lsof 已回 1596 並落了血統檔,:3750 同函數再問却回 None
+    (同 run 早 1.3s kernel_fact 燒綠,二進制與權限俱好;殭屍/佔位兩假說俱死,
+    裁決詳 ws-v120-DV-R31-adjudication.md「收尾段紅裁決」)。
+    律:shell-out 型 kernel 探詢,在相信「查無」之前必須有界重探;NT 支是
+    syscall(零進程啟動)單發即事實,原位不動。None 的 fail-closed 方向不變
+    (test_owner_query_failure_conservative 原樣成立)。本類 patch ON_NT 走
+    posix 支,雙平台俱燒。"""
+
+    def setUp(self):
+        self._saved = {k: getattr(launch, k) for k in
+                       ("ON_NT", "_port_owner_posix", "time")}
+        self.calls = []
+        self.sleeps = []
+        outer = self
+
+        class _T:                      # 只餵 sleep:睡了幾次、每次多久,全留影
+            @staticmethod
+            def sleep(s):
+                outer.sleeps.append(s)
+        launch.time = _T
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(launch, k, v)
+
+    def test_probe_retries_until_it_hits(self):
+        seq = [None, 777]                       # 第一發 = run #22 形假陰性
+
+        def probe(port):
+            self.calls.append(port)
+            return seq.pop(0)
+        launch.ON_NT = False
+        launch._port_owner_posix = probe
+        self.assertEqual(launch.port_owner_pid(9411), 777,
+                         "查無一發定讞 -- 單發探針未修(run #22 形照樣翻車)")
+        self.assertEqual(self.calls, [9411, 9411])
+        self.assertEqual(self.sleeps, [launch._OWNER_POSIX_GAP])
+
+    def test_probe_absence_is_bounded_and_honest(self):
+        def probe(port):
+            self.calls.append(port)
+            return None
+        launch.ON_NT = False
+        launch._port_owner_posix = probe
+        self.assertIsNone(launch.port_owner_pid(9412), "重探不得造真")
+        self.assertEqual(len(self.calls), launch._OWNER_POSIX_TRIES,
+                         "探詢必須恰有界:無界=凍拍的幫凶,少發=少信")
+        self.assertEqual(len(self.sleeps), launch._OWNER_POSIX_TRIES - 1,
+                         "最後一發之後不許再睡(睡在定讞之後=白賠)")
+
+    def test_gate_routes_bounded_nt_stays_single_shot(self):
+        import inspect
+        src = io.open(launch.port_owner_pid.__code__.co_filename,
+                      encoding="utf-8").read()
+        self.assertIn("def _port_owner_posix(", src)   # 原單發語保留(:1320 類鎖照燒)
+        fn = inspect.getsource(launch.port_owner_pid)
+        self.assertIn("return _port_owner_posix_bounded(", fn,
+                      "posix 閘未改道有界探 = 修復只是註解")
+        self.assertNotIn("time.sleep", fn,
+                         "sleep 只准活在有界探詢裡;混進入口=NT 路徑被拖睡")
+        self.assertIn("time.sleep(_OWNER_POSIX_GAP)",
+                      inspect.getsource(launch._port_owner_posix_bounded))
+
+
 class TestLedger(unittest.TestCase):
     def test_motion_then_green(self):                    # R2-C:綠需連續 3 拍靜止
         snap = mk_stats(requests=10, boxes=[])
@@ -3759,7 +3826,11 @@ class TestWatchdogCanary(unittest.TestCase):
         self.assertEqual(rc, 0, "do_stop 語=%r state=%r" % (
             buf.getvalue(), sorted(os.listdir(self.state))))   # 判詞必附被吞的句
         self.assertIsNone(launch.port_owner_pid(self.port))    # 端口真的空了
-        self.assertLess(time.monotonic() - t_start, 25, "RUNTIME 帽")
+        # 尾段帽同前段之法說實話:posix 冷 runner 前段實測 20.44s,尾 = do_stop
+        # 等待(≤8x0.5)+有界探最壞頭(查無端必付 (TRIES-1)*GAP),25 是 nt 單位
+        # (DV-R31 收尾段 P4:帽平台盲,run #22 同案族)。
+        cap2 = 25 if launch.ON_NT else 32
+        self.assertLess(time.monotonic() - t_start, cap2, "RUNTIME 帽")
 
     def _http_stub_thread(self, code, body=b'{"boxes": []}'):
         import threading
