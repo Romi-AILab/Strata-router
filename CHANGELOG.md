@@ -32,7 +32,21 @@ needs. No config migration: drop-in from v1.1.0.
   the wizard's URL validation refuses malformed shapes with an honest
   sentence and a re-ask instead of a traceback, and CI runs both suites
   on macOS runners on every push that clears the gate -- the legs that
-  certify Apple silicon are executed, not promised. Floor: Python 3.9+
+  certify Apple silicon are executed, not promised. The first live runs
+  of those legs (CI #21) came back red -- seven reds, six of them the
+  test layer speaking a hidden Windows
+  assumption (a creationflags assert fired off Windows, a canary child
+  imported `msvcrt` before it could answer, a `ctypes.windll` reach on a
+  kernel without one, a first-boot probe reading "connection refused" as
+  a verdict instead of "not yet", a 20.44 s real chain inside a 20 s
+  cap, a mocked subprocess blinding a ps-oracle's own eyes), the seventh
+  exposed one structural seam asymmetry in the monitor's pid adapters,
+  repaired at the seam with zero behavior change. With those fixed by
+  platform, both full suites ran green on real POSIX hardware locally
+  for the first time, on exactly this code -- and lab listeners now
+  retire shutdown-before-close, the difference between a free port and
+  one held hostage by a listener parked inside `accept()` until the
+  process dies. Floor: Python 3.9+
   on macOS (no official 3.8 ever shipped for Apple silicon -- stated,
   not faked); Windows keeps its 3.8 floor, CI-tested.
 - One entry does everything. Blank environment: the wizard asks for
@@ -150,7 +164,10 @@ failover/recovery/migration event lines.
   bar. The sweep retired the 「未報」 parenthetical from the byte-rate
   fallback too (the unit labels itself; a failure tone has no place
   where nothing failed).
-- The locks (667 -> 699 router checks; monitor suite 247 -> 301). S36
+- The locks (667 -> 704 router checks on Windows; 702 off Windows --
+  two locks are Windows-only by construction and the count lock names
+  them, so the README number is a stated platform caliber, not an
+  assumption; monitor suite 247 -> 301). S36
   pins the eleven affinity/failover laws in-process (lane keying, the
   weight arithmetic that makes steering not luck, migrate/sticky/
   avoid/degrade/last-resort); S37's rows test the live leg -- the

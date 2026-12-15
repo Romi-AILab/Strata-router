@@ -462,21 +462,57 @@ def conv(tag, turns=1):
 def wait_for(cond, timeout=25.0):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        if cond():
-            return True
+        try:
+            if cond():
+                return True
+        except OSError:
+            pass   # not-listening window: BSD/macOS refuse a pre-bind probe
+                   # instantly; some Windows configs instead HANG it to its
+                   # timeout (both measured, DV-R31). A probe's "no answer
+                   # yet" is absence, not verdict -- the verdict is the
+                   # timeout, and every caller's check still goes red when
+                   # wait_for returns False. Same law the _raw probes already
+                   # carry; get() was the unguarded twin.
         time.sleep(0.1)
     return False
 
 
 def _term(p):
-    """Terminate a lab router Popen. Windows reclaims a dead child's handle
-    under us sometimes (WinError 6 seen at suite teardown, twice) -- and a
-    crash at teardown swallows the suite's VERDICT, which is worse than the
-    race. A handle already gone is the state terminate() wanted anyway."""
+    """Terminate a lab router Popen AND reap it (DV-R31): terminate() alone
+    is not death -- the next section's prove-free gate (_free25) can arrive
+    while the child is still dying, and a dying child still owns its
+    sockets (a slow-dying listener holds its port past its own teardown).
+    The wait is bounded and can never crash the VERDICT: wait, on timeout
+    kill and wait again, and a child that survives even SIGKILL is NAMED,
+    never silently carried. Windows reclaims a dead child's handle under us
+    sometimes (WinError 6 seen at suite teardown, twice) -- and a crash at
+    teardown swallows the suite's VERDICT, which is worse than the race.
+    A handle already gone is the state terminate() wanted anyway -- and the
+    same reclaim can raise from wait()/kill() themselves, not only from
+    terminate(): every such raise says child gone-or-going (the goal), so
+    each is caught BY TYPE and the NOTE fires only on a real timeout that
+    outlived SIGKILL (a kill() that raises was a reclaim, not a survival)."""
     try:
         p.terminate()
     except OSError:
         pass
+    try:
+        p.wait(timeout=10)
+    except OSError:
+        pass                                 # handle reclaimed: child gone
+    except subprocess.TimeoutExpired:
+        try:
+            p.kill()
+        except OSError:
+            return                           # reclaimed between wait and kill
+        try:
+            p.wait(timeout=10)
+        except OSError:
+            pass                             # reclaimed mid-kill: goal state
+        except subprocess.TimeoutExpired:
+            print("  NOTE: lab child pid %s survived SIGKILL -- its port "
+                  "ownership is unresolved and the next prove-free gate will "
+                  "name it" % p.pid)
 
 
 def spawn(fn, *a):
@@ -500,6 +536,12 @@ def main():
     b = FakeStrata(B_PORT, "b", hold=0.55, serial=True, deny_count_tokens=True)
     a.start()
     b.start()
+    # the one boot whose death is the suite's death gets a speaking witness:
+    # stderr to a temp file, dumped the moment the green wait lands red.
+    # DEVNULL made the first macOS run a bare traceback with no accused (DV-R31).
+    lab_err_path = os.path.join(tempfile.gettempdir(),
+                                "strata_lab_%d.stderr" % ROUTER_PORT)
+    lab_err = open(lab_err_path, "wb")
     proc = subprocess.Popen(
         [sys.executable, ROUTER,
          "--backend", "a=http://127.0.0.1:%d" % A_PORT,
@@ -507,11 +549,20 @@ def main():
          "--listen", "127.0.0.1", "--port", str(ROUTER_PORT),
          "--max-connect-failures", "2", "--down-backoff", "2",
          "--status-interval", "0.2", "--log-level", "WARNING"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=lab_err,
     )
     try:
-        check("router starts and /healthz is green",
-              wait_for(lambda: get(ROUTER_PORT, "/healthz")[0] == 200, 20))
+        booted = wait_for(lambda: get(ROUTER_PORT, "/healthz")[0] == 200, 20)
+        if not booted:
+            try:
+                lab_err.flush()
+                with open(lab_err_path, "rb") as _lef:
+                    _etail = _lef.read()[-4000:].decode("utf-8", "replace")
+                print("---- lab router stderr (boot failed; tail) ----")
+                print(_etail if _etail.strip() else "(the router said nothing)")
+            except OSError:
+                pass
+        check("router starts and /healthz is green", booted)
 
         print("")
         print("1) passthrough -- nothing is translated")
@@ -7251,15 +7302,61 @@ def main():
                     pass
             threading.Thread(target=_svc25, daemon=True).start()
 
+    def _labsock25():
+        """The round-14 lab rule, era-gated (DV-R31): plain bind on Windows;
+        on POSIX the socket carries SO_REUSEADDR. The class it honestly
+        answers: a graceful close of THIS suite's own lab lane parks
+        TIME_WAIT on the fixed port (S28 serves traffic on 9195/9196, S29
+        then proves it free), and on POSIX a plain bind against that memory
+        raises EADDRINUSE -- SO_REUSEADDR dissolves the memory while still
+        REFUSING a live listener, the prove-free teeth intact. Windows keeps
+        the plain shape: there SO_REUSEADDR lets bind succeed over live
+        listeners (a hijacking probe would lie), and a plain bind rides over
+        TIME_WAIT natively (measured, every green Windows burn of this exact
+        S28->S29 sequence). WHAT THIS DOOR IS NOT: the fix for the sealed
+        WSL deaths -- only v5/v6 died with this door already SET (v2/v3/v4
+        died at the bare bind before the door existed; the traceback line
+        numbers 7281-vs-7298 say which run met which shape), and the door
+        being SET changed nothing (v5 died anyway). The v6b DBGPORT
+        capture caught the real occupier: a live LISTEN, the section's own
+        listener kept alive by a thread parked in accept() past its close.
+        That class is answered by _retire25 (shutdown wakes the park) and
+        locked by witness P3; the thirteen TIME_WAIT rows in the same
+        capture are what this door is for."""
+        s25 = socket.socket()
+        if os.name != "nt":
+            s25.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        return s25
+
     def _free25(p25):
-        s25 = socket.socket()      # plain, NO reuse: the round-14 lab rule --
-        try:                       # prove the port free BEFORE any spawn
+        s25 = _labsock25()         # prove the port free BEFORE any spawn
+        try:
             s25.bind(("127.0.0.1", p25))
         finally:
             s25.close()
 
+    def _retire25(l25):
+        """Release a lab listener for good (DV-R31): shutdown() FIRST, close()
+        after. The sealed forensics (v6b DBGPORT line): a listener whose
+        daemon accept-loop is PARKED in accept() SURVIVES a plain close() on
+        POSIX -- the parked syscall holds the socket, and the socket holds
+        its bound port (state 0A at the next section's probe, while a
+        post-mortem ss sees nothing, because the port really does die with
+        the process). shutdown() wakes the park; then close() releases. On
+        Windows a plain close of a listener measurably does release (every
+        green burn rode it), but the wake-then-close ritual is what the
+        WHOLE house must use once one era proves the short form a lie."""
+        try:
+            l25.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            l25.close()
+        except OSError:
+            pass
+
     def _listen25(p25):
-        s25 = socket.socket()
+        s25 = _labsock25()
         s25.bind(("127.0.0.1", p25))
         s25.listen(8)
         return s25
@@ -7786,10 +7883,7 @@ def main():
                   "first=%r n=%d ttfb=%.2fs" % (_d27.split(b"\r\n", 1)[0][:46], len(_d27), _t27))
         finally:
             _term(_p27)
-            try:
-                _ls27.close()
-            except OSError:
-                pass
+            _retire25(_ls27)
         _src27 = open(ROUTER, encoding="utf-8").read()
         _own27 = open(_SELF, encoding="utf-8").read()
         _n27 = sum(1 for _nd27 in ast.walk(ast.parse(_src27))
@@ -7921,7 +8015,10 @@ def main():
                     c28, _ = sock28.accept()
                 except OSError:
                     return
+                _acc28.append(c28)
                 threading.Thread(target=_svc28, args=(c28,), daemon=True).start()
+
+        _acc28 = []         # every leg this lab box accepted -- owned here
 
         def _probe28(method="POST"):
             s28 = socket.create_connection(("127.0.0.1", _S28_RTR), timeout=8)
@@ -8025,10 +8122,14 @@ def main():
                   "first=%r healthz=%d ttfb=%.2fs" % (_d28.split(b"\r\n", 1)[0][:46], _h28, _t28))
         finally:
             _term(_p28)
-            try:
-                _ls28.close()
-            except OSError:
-                pass
+            _retire25(_ls28)
+            for _c28 in _acc28:             # hygiene: the documented 4.0s
+                try:                        # wait shapes CAN still hold a
+                    _c28.close()            # leg at section end (the v6b
+                except OSError:             # capture found only closed legs
+                    pass                    # -- thirteen TIME_WAIT rows, the
+                                            # P2 class; P3 keeps the open-leg
+                                            # race from ever growing teeth)
         _sites28, _keys28 = 0, set()
         for _nd28 in ast.walk(ast.parse(_src27)):
             if (isinstance(_nd28, ast.BoolOp) and isinstance(_nd28.op, ast.Or)
@@ -8284,10 +8385,7 @@ def main():
                   "first=%r healthz=%d" % (_d29.split(b"\r\n", 1)[0][:40], _h29))
         finally:
             _term(_p29)
-            try:
-                _ls29.close()
-            except OSError:
-                pass
+            _retire25(_ls29)
         check("S29/bootlabel: the boot line names the lane it bounds -- the old 'client read timeout' printed the BOX-response cap under a caller-side name (B-C1: r17c1/c3b proved the same number IS the box cap, 502@2.515s, while caller stalls run 12+ s uncapped exactly as the README's trust model documents)",
               "box lane read timeout" in _src27 and "client read timeout" not in _src27,
               "new=%r old=%r" % ("box lane read timeout" in _src27,
@@ -8568,10 +8666,7 @@ def main():
                 lambda d: d.startswith(b"HTTP/1.1 200") and b'{"ok":1}' in d)
         finally:
             _term(_p31)
-            try:
-                _ls31.close()
-            except OSError:
-                pass
+            _retire25(_ls31)
 
         # ---- S32: DV-fix22 -- the wording harvest's own locks. Zero wiring
         # this round, so every row is static: the two README locks read _rd
@@ -9181,23 +9276,190 @@ def main():
         except Exception as _e35x:
             check(_LX35, False, "source scan died: %r" % (_e35x,))
 
+        # ---- DV-R31: the wait-tolerance law, locked as behavior (not comment).
+        # The first macOS run died exactly here: a pre-bind ConnectionRefusedError
+        # killed the whole suite before the lab router ever got its boot seconds.
+        # The class: absence during a wait is "not yet"; the tolerance may swallow
+        # NOTHING else -- an all-Exception wait loop would launder real bugs.
+        def _h_always_oserr():
+            raise ConnectionRefusedError(61, "DV-R31 injected: never answers")
+        check("DV-R31/H/1: wait_for turns transport absence (OSError family) into 'not yet' -- a condition that always raises ConnectionRefusedError lands the wait at its timeout and returns False; it does not kill the run (pre-fix, this exact shape died at the first poll: the sealed smoke-macos autopsy)",
+              wait_for(_h_always_oserr, 0.35) is False)
+        def _h_always_typeerr():
+            raise TypeError("DV-R31 injected: a real bug must not be swallowed")
+        _h_leak = None
+        try:
+            wait_for(_h_always_typeerr, 0.35)
+        except TypeError as _h_exc:
+            _h_leak = str(_h_exc)
+        check("DV-R31/H/2: the tolerance swallows the OSError family ONLY -- a non-transport exception inside a waited condition still travels straight through to the runner",
+              _h_leak == "DV-R31 injected: a real bug must not be swallowed")
+
+        # ---- DV-R31: the prove-free rule and its death forensics. The WSL
+        # rehearsals died here six times (v2..v6 + v6b); the v6b in-the-act
+        # capture (/proc/net/tcp dumped from the failing bind) caught the
+        # occupier: ONE live LISTEN (state 0A) on 9195 under thirteen
+        # TIME_WAIT rows -- not TIME_WAIT (the era gate had that door open
+        # since v5 and it did not save the run): S28's listener SURVIVED
+        # its close() because the section's daemon accept-loop thread was
+        # parked inside accept(), and a parked syscall keeps the socket and
+        # its bound port alive until process death. The witnesses below pin
+        # each class separately: P1 the teeth, P2 the TIME_WAIT door, P3
+        # the parked-listener era split AND the shutdown-first ritual.
+
+        def _w_live25():
+            # witness shape: an OS-assigned port (zero fixed-port collision
+            # risk, the S34 house rule) turned into a LIVE listener -- what
+            # the era-gated probe must STILL refuse.
+            _w1 = _listen25(0)
+            _w1p = _w1.getsockname()[1]
+            _w1r = False
+            try:
+                _free25(_w1p)
+            except OSError:
+                _w1r = True
+            _w1.close()
+            return _w1r
+
+        check("DV-R31/P1: the era gate keeps the prove-free teeth -- a LIVE listener on the probed port still refuses the probe on BOTH platforms (the round-14 rule is era-gated, never era-lost)",
+              _w_live25())
+
+        def _w_tw25():
+            # witness shape: the suite's OWN just-closed lane -- server side
+            # closes FIRST so the kernel parks TIME_WAIT on the probed port
+            # (the S28->S29 death, reproduced at witness scale). Memory of a
+            # closed connection is not an occupier: the probe must pass.
+            _w2 = _listen25(0)
+            _w2p = _w2.getsockname()[1]
+            _wc = socket.socket()
+            _wc.connect(("127.0.0.1", _w2p))
+            _wa, _ = _w2.accept()
+            _wa.close()                       # active close from the lab side
+            _wc.close()
+            _w2.close()
+            try:
+                _free25(_w2p)
+            except OSError:
+                return False
+            return True
+
+        check("DV-R31/P2: TIME_WAIT left by this suite's own earlier lab lane does not block the probe (the first theory's door, kept honestly: a graceful close really does park TIME_WAIT and POSIX needs the reuse door -- the v6b capture stacked thirteen TIME_WAIT rows under the killer; Windows rides over TIME_WAIT natively. But the SEALED WSL death was NOT this class: the DBGPORT line caught a live LISTEN, locked one row below)",
+              _w_tw25())
+
+        def _w_park25():
+            # witness shape = the sealed v6b capture ITSELF (DBGPORT line:
+            # state 0A on 9195 while S29 probed): the death was a listener
+            # whose daemon accept-loop sat PARKED in accept(), and a plain
+            # close() of the fd left the park (and the port) alive on POSIX.
+            # Reproduced at witness scale on a fresh OS-assigned port. The
+            # era split is PINNED, not assumed: POSIX must show the port
+            # STILL OCCUPIED after close-only (the death); Windows must show
+            # it RELEASED (why this suite was always green there). Then the
+            # new ritual -- shutdown FIRST (wakes the park), close after --
+            # must release on EVERY era. The witness leaves no corpse: a
+            # POSIX listener that survived close() is woken by one connect.
+            _w3 = _listen25(0)
+            _w3p = _w3.getsockname()[1]
+
+            def _park3():
+                try:
+                    _c3, _ = _w3.accept()
+                    _c3.close()
+                except OSError:
+                    pass
+
+            _t3 = threading.Thread(target=_park3, daemon=True)
+            _t3.start()
+            time.sleep(0.2)                    # the park settles into accept()
+            _w3.close()                        # the OLD ritual: close only
+            time.sleep(0.2)
+            _occupied = False
+            try:
+                _free25(_w3p)
+            except OSError:
+                _occupied = True
+            _era_pinned = _occupied if os.name != "nt" else (not _occupied)
+            _wake_freed = True               # nothing to wake on an era that
+            if _occupied:                    # already released at close
+                try:                         # one connect wakes the corpse
+                    _k3 = socket.create_connection(("127.0.0.1", _w3p),
+                                                   timeout=1.0)
+                    _k3.close()
+                except OSError:
+                    pass
+                _t3.join(3.0)                # the parked syscall unwinds...
+                for _wk25 in range(20):      # ...and the wake must CLEAN:
+                    try:                     # the port becomes bindable
+                        _free25(_w3p)
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                else:
+                    _wake_freed = False
+            _w4 = _listen25(0)
+            _w4p = _w4.getsockname()[1]
+
+            def _park4():
+                try:
+                    _c4, _ = _w4.accept()
+                    _c4.close()
+                except OSError:
+                    pass
+
+            _t4 = threading.Thread(target=_park4, daemon=True)
+            _t4.start()
+            time.sleep(0.2)
+            _retire25(_w4)                     # the NEW ritual: wake, then close
+            _t4.join(3.0)
+            _released = False
+            try:
+                _free25(_w4p)
+                _released = True
+            except OSError:
+                pass
+            return _era_pinned and _wake_freed and _released
+
+        check("DV-R31/P3: the SEALED WSL death class at witness scale -- a listener whose accept-loop is PARKED survives close(): the era split is PINNED (POSIX: the port stays LISTENed on -- the v2..v6 death, DBGPORT state 0A; Windows: close releases, the measured reason CI was green); the new ritual shutdown-then-close releases on BOTH eras, AND the wake is asserted, not assumed: the connect that wakes the parked corpse must leave the port bindable again (_retire25: the house rule for lab listeners from this round on -- five lab listeners converted, the early-section ones staying close-only is a REGISTERED exception, not an oversight)",
+              _w_park25())
+
         # ---- A3: the Tests line, lexical (the footer IS the README's number)
+        # Since DV-R31 the comparison is OS-aware, and the delta is NAMED, never a guess:
+        # the README carries the WINDOWS live count; a POSIX run legitimately lands lower
+        # by exactly the checks that can only exist on Windows -- listed here by their
+        # exact labels (the count is DERIVED from this list, so list and delta cannot drift):
+        #   1. the SO_EXCLUSIVEADDRUSE co-bind lock -- the flag itself is Windows-only
+        #   2. the unopenable-DPAPI-blob lock -- DPAPI does not exist off Windows
+        #      (both listed verbatim in the tuple below, which is the machine truth)
+        # OS-gated if/else PAIRS (e.g. the v1.2.17 keys-replace retry gate vs its off-Windows
+        # "keys write path intact" else) fire exactly once per run -- they are NOT deltas.
+        # If a third OS-gated check appears without joining this list, A3 goes red on the
+        # OTHER OS's burn until the list or the gate itself is fixed. (v7 WSL: README said
+        # 704, the run landed 702 -- these two checks, found by label census against the
+        # sealed Windows log; nothing else differed.)
+        _NT_ONLY25 = (
+            "Windows: a second router cannot silently co-bind the port (SO_EXCLUSIVEADDRUSE)",
+            "v1.2.14: an unopenable DPAPI blob is fatal and names the copied-file "
+            "failure mode (blobs never travel between users/machines)",
+        )
         _ft25 = _rd.split("python smoke_test.py")[-1]
         _num25 = (_ft25.split("# ", 1)[1].split(" checks", 1)[0].strip()
                   if "# " in _ft25 else "?")
-        check("S25/A3: the README Tests number IS this run's live count -- the lexical upgrade of S16/F-7 (the old lock only BANNED a stale word; the footer is the README's number, so the number is now COMPARED, itself included)",
-              _num25 == str(len(CHECKS) + len(FAILS) + 1),
-              "README says %r, this run lands at %d" % (_num25, len(CHECKS) + len(FAILS) + 1))
+        _live25 = len(CHECKS) + len(FAILS) + 1
+        try:
+            _exp25 = int(_num25) - (0 if os.name == "nt" else len(_NT_ONLY25))
+            _a3ok25 = (_live25 == _exp25)
+        except ValueError:
+            _exp25, _a3ok25 = _num25, False
+        check("S25/A3: the README Tests number IS this run's live count -- the lexical upgrade of S16/F-7 (the old lock only BANNED a stale word; the footer is the README's number, so the number is now COMPARED, itself included); DV-R31 made it OS-aware: README carries the Windows count, any other OS expects it minus the Windows-only locks NAMED in the code above (the delta is derived from that list)",
+              _a3ok25,
+              "README says %r (%s expects %r), this run lands at %d" % (_num25, os.name, _exp25, _live25))
     finally:
         _term(_p25a)
         _term(_p25f)
         _term(_p25e)
         _st25.set()
         for _ls25 in (_ls25a, _ls25f, _ls25e):
-            try:
-                _ls25.close()
-            except OSError:
-                pass
+            _retire25(_ls25)
 
     print("")
     if FAKE_ERRORS:

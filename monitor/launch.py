@@ -66,13 +66,21 @@ def _pid_alive_posix(pid):
         return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True        # 別人的程序:「存在」是唯一該知道的事(三因子照樣拒殺)
     except OSError:
         return False
+    # kill(2) 對屍體也成功:POSIX 殭屍(已終止、待父方 wait())不是活物。
+    # nt 的 oracle 讀「狀態」(GetExitCodeProcess),POSIX 孿生也必須問狀態 --
+    # 否則 [K] 對自家 SIGKILL 掉的子程序會報「連 /F 都殺不掉」(DV-R31 紅證:
+    # do_stop 語。ps stat 讀 kernel 表,零副作用;殭屍態讀不到時維持 kill(0)
+    # 的存在證據(True),下一拍再問 -- 保守方向與 nt 同。
+    st = _ps_out(["ps", "-o", "stat=", "-p"], pid)
+    if st and st[:1] == "Z":
+        return False
+    return True
 
 
 def _etime_to_secs(raw):
@@ -124,18 +132,21 @@ def _image_name_posix(pid):
 
 def _pid_matches_posix(rec):
     """三因子 POSIX 版:活著 ∧ 建立時間在容差內 ∧ 映像名 python*。
-    任何一環缺/不符 => False(拒殺) -- 殺無赦禁令不隨平台鬆綁。"""
+    任何一環缺/不符 => False(拒殺) -- 殺無赦禁令不隨平台鬆綁。
+    DV-R31:三因子一律經公共件(pid_alive/get_created/image_name)。公共件
+    第一行按 ON_NT 回孿生,零行為差;雙平台同一把縫 -- 孿生若直呼私有件,
+    補公共縫的測在 POSIX 全數繞過(紅證:test_third_kill_factor_is_image)。"""
     if not isinstance(rec, dict):
         return False
     pid, created = rec.get("pid"), rec.get("created")
     if not isinstance(pid, int) or pid <= 0 or not isinstance(created, int):
         return False
-    if not _pid_alive_posix(pid):
+    if not pid_alive(pid):
         return False
-    live = _get_created_posix(pid)
+    live = get_created(pid)
     if live is None or abs(live - created) > _POSIX_CREATED_TOL:
         return False
-    img = (_image_name_posix(pid) or "").lower()
+    img = (image_name(pid) or "").lower()
     return os.path.basename(img).startswith("python") if img else False
 
 

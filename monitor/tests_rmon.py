@@ -1347,10 +1347,13 @@ class TestMacPortability(unittest.TestCase):    # DV-R28/F1:Mac 死點全數在�
     def test_detach_kwargs_per_platform(self):
         fn = getattr(launch, "_popen_detach_kwargs", None)
         self.assertIsNotNone(fn, "_popen_detach_kwargs 缺席(F1)")
-        self.assertEqual(fn().get("creationflags"),
-                         launch.DETACHED_PROCESS | launch.CREATE_NEW_PROCESS_GROUP)
         old = launch.ON_NT
         try:
+            launch.ON_NT = True        # 測 nt 支就要釘 nt 態:非 NT 機上 fn() 誠實
+                                       # 回 POSIX 形,creationflags 斷言無效
+                                       # (DV-R31 macOS 紅:None != 520)
+            self.assertEqual(fn().get("creationflags"),
+                             launch.DETACHED_PROCESS | launch.CREATE_NEW_PROCESS_GROUP)
             launch.ON_NT = False
             self.assertEqual(fn(), {"start_new_session": True})
         finally:
@@ -2784,11 +2787,21 @@ class TestWatchdogKnife0(unittest.TestCase):
 
     # --- 三因子 + target 血統(D1''(c):pid_matches 是值守唯一 kernel 佐證) ---
     def test_pid_record_three_factor_and_target(self):
-        launch.write_pid(os.getpid(), target="127.0.0.1:8088")
-        rec = launch.read_pid()
-        self.assertEqual(rec["target"], "127.0.0.1:8088")
-        self.assertTrue(launch.pid_matches(rec))               # 活 router 三因子恆真
-        self.assertFalse(launch.pid_matches({"pid": os.getpid(), "created": 1}))
+        # 本測要真 kernel oracle 說話:setUp 的假 launch.subprocess 是 do_start_core
+        # 戰場的牙,但它蒙住了 POSIX 孿生的 ps 眼(created=None -> 誠實拒殺 -> FAIL);
+        # nt 路走 ctypes 不經 subprocess,從未看見 -- 「握著 oracle 要 oracle 說話」
+        # (DV-R31 macOS 紅)。真三因子段還真模組,縫照常收。
+        real_sub, real_time = launch.subprocess, launch.time
+        try:
+            launch.subprocess = subprocess
+            launch.time = time
+            launch.write_pid(os.getpid(), target="127.0.0.1:8088")
+            rec = launch.read_pid()
+            self.assertEqual(rec["target"], "127.0.0.1:8088")
+            self.assertTrue(launch.pid_matches(rec))               # 活 router 三因子恆真
+            self.assertFalse(launch.pid_matches({"pid": os.getpid(), "created": 1}))
+        finally:
+            launch.subprocess, launch.time = real_sub, real_time
 
     # --- 變體①:上線前子進程已死(含贏家側 timeout) -> 不釘檔,rc2 誠實崩潰路 ---
     def test_dead_child_before_online_does_not_pin(self):
@@ -3725,7 +3738,11 @@ class TestWatchdogCanary(unittest.TestCase):
             self.assertEqual(launch.read_pid()["pid"], 424242)   # 觸發拍只畫不動(D'')
             fake_t[0] += 2.0
             hw.on_tick("refused")                 # N+1 入口:真 spawn
-            self.assertLess(time.monotonic() - t_start, 20, "RUNTIME 帽")
+            # RUNTIME 帽 = 「鏈走得完」閘,非產品時序規格。nt 20s 有歷史餘裕;
+            # posix 45s = 冷 runner 封證 macOS 20.44s 穿 20 + 暖機 WSL 4.6s 全鏈
+            # (DV-R31:同一條鏈在冷 Apple runner 上就是 20 出頭,帽要說實話)。
+            cap = 20 if launch.ON_NT else 45
+            self.assertLess(time.monotonic() - t_start, cap, "RUNTIME 帽")
             rec = launch.read_pid()
             self.assertIsNotNone(rec, "埠主==自家子應蓋檔:%s" % err.getvalue())
             self.assertEqual(rec["target"], "127.0.0.1:%d" % self.port)
@@ -3739,7 +3756,8 @@ class TestWatchdogCanary(unittest.TestCase):
             os.environ.pop("WD_STUB_PORT", None)
             os.environ.pop("WD_STUB_LIFE", None)
             launch._lock_release(hw.lock_fd)
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 0, "do_stop 語=%r state=%r" % (
+            buf.getvalue(), sorted(os.listdir(self.state))))   # 判詞必附被吞的句
         self.assertIsNone(launch.port_owner_pid(self.port))    # 端口真的空了
         self.assertLess(time.monotonic() - t_start, 25, "RUNTIME 帽")
 
@@ -3817,14 +3835,26 @@ class TestWatchdogCanary(unittest.TestCase):
         path = launch.watch_paths(self.cfg())["lock"]
         fd = launch._lock_acquire(path)
         self.assertIsNotNone(fd)
-        child = ("import os,sys,time,msvcrt\n"
+        # 雙程序真相的子程序必須用「和產品同原語」的鎖:nt=msvcrt.LK_NBLCK、
+        # POSIX=fcntl.flock(LOCK_EX|LOCK_NB) -- 鏡像 _lock_acquire_posix。
+        # 硬 import msvcrt 的子腳本在 macOS 上 import 即炸,首行 Traceback
+        # 冒充WAIT(DV-R31 紅證)。
+        child = ("import os,sys,time\n"
+                 "if os.name == 'nt':\n"
+                 "    import msvcrt\n"
+                 "    def _try(fd):\n"
+                 "        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)\n"
+                 "else:\n"
+                 "    import fcntl\n"
+                 "    def _try(fd):\n"
+                 "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
                  "p = sys.argv[1]\n"
                  "end = time.time() + 12\n"
                  "while time.time() < end:\n"
                  "    fd = os.open(p, os.O_RDWR | os.O_CREAT)\n"
                  "    try:\n"
                  "        os.lseek(fd, 0, os.SEEK_SET)\n"
-                 "        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)\n"
+                 "        _try(fd)\n"
                  "        print('GOT', flush=True)\n"
                  "        break\n"
                  "    except OSError:\n"
@@ -4241,11 +4271,18 @@ class TestWatchdogL2B(unittest.TestCase):
         # 走縫比照刀1 教義(副作用都走縫),零真子程序;README 資安紅線宣稱
         # 「有測試把關」從此刻起對這半條腿也成立。
         rec = {"pid": 4242, "created": 12345, "target": "127.0.0.1:9401"}
+        # 映像樣板依平台成形:POSIX 的程序映像從不長 Windows 反斜線,basename
+        # 語意在各自平台成立 -- 「python* 大小寫不論」不必借 nt 形(DV-R31)
+        if launch.ON_NT:
+            img_no, img_yes = ("C:\\Windows\\System32\\cmd.exe",
+                               "C:\\Python313\\PYTHON.EXE")
+        else:
+            img_no, img_yes = ("/bin/sh", "/usr/local/bin/PYTHON3")
         self.setp(launch, "pid_alive", lambda pid: True)
         self.setp(launch, "get_created", lambda pid: 12345)
-        self.setp(launch, "image_name", lambda pid: "C:\\Windows\\System32\\cmd.exe")
+        self.setp(launch, "image_name", lambda pid: img_no)
         self.assertFalse(launch.pid_matches(rec))
-        self.setp(launch, "image_name", lambda pid: "C:\\Python313\\PYTHON.EXE")
+        self.setp(launch, "image_name", lambda pid: img_yes)
         self.assertTrue(launch.pid_matches(rec))    # python* 大小寫不論
 
     # ------------------------------------------------ M58 構造棄權
@@ -4518,6 +4555,11 @@ class TestWatchdogR2A(unittest.TestCase):
         self.assertEqual(len(spawns), 3)       # 「冷卻末自然攢回」必須在真時序下成立
 
     # ------------------------------------------------ P1-1 佔 log 停用是背叛
+    @unittest.skipUnless(os.name == "nt",
+                         "nt 內核分享語義專屬場景(讀者 share-read 佔 log 令追加寫入吃 "
+                         "PermissionError);POSIX 無此內核概念。類覆蓋不丟:可移植雙生 "
+                         "test_blocked_log_backfills_after_recovery(os.mkdir 佔位,"
+                         "雙平台俱燒)同測「log 開不了 -> 降級不自殺」")
     def test_router_log_held_degrades_not_disables(self):
         # Notepad 開 router.log(share=READ)是用戶照 README 除錯的常態動作;
         # 值守恰好在最需要救機的瞬間被一本記事本殺死 = D''4 白文違反(實測

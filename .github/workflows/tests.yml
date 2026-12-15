@@ -69,7 +69,7 @@ jobs:
         with: { python-version: "3.13" }
       - working-directory: monitor
         run: python tests_rmon.py
-  linux-read-leg:                    # ubuntu leg: gate only, until smoke is proven on Linux/WSL once
+  linux-read-leg:                    # ubuntu leg: audit + read only. DV-R31 proved full smoke green on local POSIX/WSL (702/0) -- whether to also run it here (budget: the suite needs a real time window) is a separate decision, booked in the round's report.
     needs: gate-and-all
     runs-on: ubuntu-latest
     timeout-minutes: 10

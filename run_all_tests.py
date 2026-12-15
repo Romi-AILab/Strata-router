@@ -3,7 +3,9 @@
 """run_all_tests.py -- the one command that answers "is the whole thing OK?".
 
 Order matters: the gate SELFTEST first (a gate without teeth certifies
-nothing -- M2-A/P1-1), then the packaging red lines (they decide whether
+nothing -- M2-A/P1-1) and beside it the runner's own selftest (0a2,
+DV-R31/G: a runner that cannot surface the reason behind its own red lines
+certifies nothing either), then the packaging red lines (they decide whether
 this repo may be pushed at all), then each package's own suite. Ports:
 smoke_test.py binds only fixed loopback ports in 9120-9199 (9298 is an
 in-process config value, never bound); tests_rmon.py stays inside loopback
@@ -148,6 +150,104 @@ def _stdlib_era(exe):
         return "?unreadable"
 
 
+def _red_evidence(lines):
+    """DV-R31/G: a red whose reason is hidden certifies nothing -- the DV-R26
+    "print every red line" lesson, finished. unittest prints the WHY *under*
+    the header::
+
+        FAIL: test_x (cls.test_x)
+        ----------------------------------------------------------------------
+        Traceback (most recent call last): ...
+        AssertionError: <reason>
+
+    The old extraction stopped at the "FAIL: " line and silently dropped every
+    AssertionError (sealed accusation, this round: against CI run #21's real
+    output it surfaced 5/5 headers and 0/6 assertion lines). Rule: each
+    unittest "FAIL: " header travels with the evidence block under it, up to
+    the next header, the verdict footer, or a ===== block start (12-line cap
+    per block, and the cap speaks). smoke-style "FAILED: label -- detail"
+    lines carry their reason in-line and travel alone.
+    """
+    out = []
+    i, n = 0, len(lines)
+    while i < n:
+        s = lines[i].strip()
+        if s.startswith("FAIL: ") or s.startswith("ERROR: "):
+            out.append(s[:200])
+            j, got = i + 1, 0
+            while j < n:
+                t = lines[j].strip()
+                if (t.startswith("FAIL: ") or t.startswith("ERROR:")
+                        or t.startswith("FAILED") or t.startswith("Ran ")
+                        or t == "OK" or t[:4] == "===="):
+                    break
+                if t and t[:4] != "----":
+                    got += 1
+                    if got <= 12:
+                        out.append(t[:200])
+                j += 1
+            if got > 12:
+                out.append("(evidence block capped at 12 lines; %d more)" % (got - 12))
+            i = j
+        elif s.startswith("FAILED:"):
+            out.append(s[:200])
+            i += 1
+        else:
+            i += 1
+    return out
+
+
+def selftest():
+    """Teeth for the teeth (same doctrine as audit_package --selftest): the
+    extraction above must surface NAME + REASON, proven by running a real
+    synthetic unittest child (zero ports, one temp dir, cleaned up)."""
+    import shutil
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="r31g-selftest-")
+    try:
+        with open(os.path.join(tmp, "synth_test.py"), "w", encoding="utf-8") as fh:
+            fh.write(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_marker(self):\n"
+                "        self.assertNotIn('750', 'panel 750 line',"
+                " 'R31G-MUST-SURFACE')\n"
+                "    def test_error_marker(self):\n"
+                "        raise ValueError('R31G-THIRD')\n"
+                "if __name__ == '__main__':\n"
+                "    unittest.main()\n")
+        r = subprocess.run([PY, "-I", "synth_test.py"], cwd=tmp,
+                           capture_output=True, env=ENV)
+        out = r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
+        if r.returncode == 0:
+            print("run_all_tests --selftest: RED -- the synthetic failing "
+                  "test PASSED; the harness lies about lying")
+            return 1
+        joined = "\n".join(_red_evidence(out.splitlines()))
+        bad = []
+        if "FAIL: test_marker" not in joined:
+            bad.append("red test name not surfaced")
+        if "R31G-MUST-SURFACE" not in joined:
+            bad.append("assertion REASON not surfaced (the G defect)")
+        if "ERROR: test_error_marker" not in joined:
+            bad.append("errored test name not surfaced")
+        if "R31G-THIRD" not in joined:
+            bad.append("ERROR block (a crash, not an assert) not surfaced")
+        if "R31G-SECOND" not in "\n".join(
+                _red_evidence(["chatter", "FAILED: S99/x -- detail R31G-SECOND",
+                               "PASS tail"])):
+            bad.append("FAILED: in-line detail lost")
+        if _red_evidence(["a FAILed chatter line", "nothing red here"]):
+            bad.append("chatter treated as red")
+        if bad:
+            print("run_all_tests --selftest: RED (%s)" % "; ".join(bad))
+            return 1
+        print("run_all_tests --selftest: ALL GREEN (reds keep name AND reason)")
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def run_suite(name, argv, cwd, pattern, floor, floor_word):
     path = os.path.join(cwd, argv[1])
     if not os.path.isfile(path):
@@ -184,19 +284,23 @@ def run_suite(name, argv, cwd, pattern, floor, floor_word):
         # captured and invisible: a red whose name is hidden certifies nothing
         # (same doctrine as R2A/P3-5, now applied to the FAIL path too).
         evi = [ln.strip() for ln in lines
-               if ln.strip().startswith("FAILED:") or ln.strip().startswith("FAIL: ")]
-        why = "; ".join(e[len("FAILED:") if e.startswith("FAILED:")
-                          else len("FAIL:"):].strip()[:150] for e in evi[:8])
+               if ln.strip().startswith(("FAILED:", "FAIL: ", "ERROR: "))]
+        why = "; ".join(e.split(":", 1)[1].strip()[:150] for e in evi[:8])
         FAILS.append("%s: exit %d (%s)" % (name, r.returncode, why or tail[:120]))
         print("  FAIL  %s -- exit %d (%d red line(s) surfaced)" % (name, r.returncode, len(evi)))
         # DV-R26 lesson, paid in full: run #17's era trio sat in THIS print's
         # trimmed tail -- 8 of 14 shown, and the hidden reds slept through a
         # fix round and an erratum. A count without names certifies nothing:
         # print every red line (64 cap, and the cap itself speaks).
-        for e in evi[:64]:
-            print("        " + e[:200])
-        if len(evi) > 64:
-            print("        ... %d more red line(s) beyond the 64-line cap" % (len(evi) - 64))
+        # DV-R31/G finished the lesson one layer down: NAMES without reasons
+        # are the same lie -- printed lines are now _red_evidence, each
+        # unittest FAIL header travelling with its AssertionError block.
+        evidence = _red_evidence(lines)
+        for e in evidence[:64]:
+            print("        " + e)
+        if len(evidence) > 64:
+            print("        ... %d more evidence line(s) beyond the 64-line cap"
+                  % (len(evidence) - 64))
         if not evi:
             print("        no FAILED/FAIL line parsed; tail:")
             print("\n".join(("        " + ln) for ln in lines[-12:]))
@@ -272,6 +376,8 @@ def check_root_entry():
 
 
 def main():
+    if "--selftest" in sys.argv[1:]:
+        return selftest()
     print("== 0a. gate selftest (does the audit still have teeth?) ==")
     sys.stdout.flush()
     r = subprocess.run([PY, os.path.join(HERE, "audit_package.py"), "--selftest"],
@@ -279,6 +385,15 @@ def main():
     if r.returncode != 0:
         FAILS.append("audit_package --selftest failed -- a blind gate certifies "
                      "nothing; fix the patterns before trusting any push")
+    print("")
+    print("== 0a2. runner selftest (do our reds keep their reasons?) ==")
+    sys.stdout.flush()
+    r = subprocess.run([PY, os.path.join(HERE, "run_all_tests.py"), "--selftest"],
+                       cwd=HERE, env=ENV)
+    if r.returncode != 0:
+        FAILS.append("run_all_tests --selftest failed -- the runner cannot name "
+                     "the reason behind its own red lines; fix the extraction "
+                     "before trusting any verdict it prints")
     print("")
     print("== 0b. packaging gate ==")
     sys.stdout.flush()
