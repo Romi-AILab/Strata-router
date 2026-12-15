@@ -5,13 +5,13 @@
 ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
 ![Dependencies](https://img.shields.io/badge/dependencies-stdlib--only-brightgreen)
 ![Router](https://img.shields.io/badge/router-cross--platform-green)
-![Monitor](https://img.shields.io/badge/monitor-Windows--only-blue)
+![Monitor](https://img.shields.io/badge/monitor-Windows%2BPOSIX-blue)
 
 **Two sibling packages, one repo, still two independent programs.**
 `router/` is a single-file, pure-stdlib passthrough proxy that steers
-Anthropic/OpenAI streaming traffic across identical local inference boxes —
-affinity first, least-queued second. `monitor/` is a terminal-only live panel
-with a windowed watchdog. One command proves the whole repo:
+Anthropic/OpenAI streaming traffic across identical local or remote inference
+boxes — affinity first, least-queued second. `monitor/` is a terminal-only
+live panel with a windowed watchdog. One command proves the whole repo:
 `python run_all_tests.py`.
 
 **[中文 ↓](#中文)**
@@ -40,17 +40,33 @@ with a windowed watchdog. One command proves the whole repo:
   (session affinity), new work lands on the least-queued box, a slow box is
   never marked dead, and every abort is booked under its true cause.
 - **monitor** — `rmon.py`, a read-only terminal panel (byte-level zero POST)
-  plus `launch.py`, a one-command launcher with a windowed watchdog
-  (Windows-only; the standalone `rmon.py` runs anywhere).
+  plus `launch.py`, a one-command launcher with a windowed watchdog. Since
+  v1.2.0 the launcher runs on both worlds: kernel32 oracles on Windows
+  (byte-exact, the whole Windows suite is its lock), `os.kill`/`ps`/`lsof`/
+  `fcntl` adapters on POSIX — the macOS legs below execute on every push
+  that clears the gate.
 
 ## Requirements
 
 Python **3.8+**, standard library only — no pip installs. `router/` runs on
 any OS (its smoke suite is certified on Windows; run it on yours to see).
-`monitor/`'s launcher and watchdog are **Windows-only** (console API); the
-standalone `rmon.py` read-only panel also runs on POSIX, untested there.
+The monitor launcher/watchdog is **Windows and macOS/Linux**: Windows keeps
+the 3.8 floor (CI tests it there); on macOS the proven line is **3.9+** —
+CI's arm64 runners carry no 3.8 at all, so the macOS legs pin 3.13 and
+prove the adapter layer there; on Linux the code keeps the 3.8 floor, but
+no CI leg executes Linux 3.8 — run it on yours to see.
 
 ## Quick start — router
+
+First run in a blank environment: double-click `!-start.bat` (or
+`python monitor/launch.py go`) — the same terminal walks a one-time setup
+wizard (endpoint lines `NAME URL`, a read-only liveness probe, writes
+`router.json` from the example, then offers the hidden-prompt key door
+per box). Aborting at any step before the write changes no file; after
+the write, what landed is a complete, key-free config (keys live only
+behind the `--set-key` door). The launcher never handles or
+reads key bytes itself, and an existing setup is never touched or rewritten.
+The manual flow below works as always:
 
 ```powershell
 cd router
@@ -71,7 +87,10 @@ the docs belong to the Strata box itself. Full guide:
 ## Quick start — monitor
 
 Windows: double-click `!-start.bat` at the repo root (or `python monitor/launch.py go`).
-POSIX: `python monitor/rmon.py` for the read-only panel.
+macOS/Linux: double-click `start.command` at the repo root (if macOS refuses,
+`chmod +x start.command` once), or run `./start.command`. Both entries do the
+same thing: setup wizard if blank, then router + live panel in one window.
+`python monitor/rmon.py` alone still works anywhere as the read-only panel.
 Details: [monitor/README.md](monitor/README.md).
 
 ## Configuration
@@ -122,7 +141,8 @@ that silently vanish are worse than red tests, so fewer checks fails the
 run. Current floors: smoke **210**, rmon **204**. CI runs these same gates
 and suites on Windows legs (the gate leg runs this very command on 3.13; the
 3.8/3.13 matrix legs run both suites directly — the live proof of the floor
-claim).
+claim), plus macOS legs (3.13) where the launcher's POSIX adapter twins and
+their behavior oracles actually execute.
 
 ## Limitations (honest list)
 
@@ -131,8 +151,12 @@ claim).
   firewall.
 - On POSIX the keys file is plaintext at rest (DPAPI, the encrypted keyring,
   is a Windows facility); keep POSIX deployments on loopback.
-- Monitor's one-command launcher and watchdog are Windows-only; the test
-  suite is certified on Windows.
+- The monitor's POSIX launcher is adapter-based by doctrine: liveness is
+  `os.kill(pid,0)`, port ownership is `lsof`, watchdog locking is
+  `flock(LOCK_NB)`, and a process' creation time is a `ps etime`
+  approximation matched within a 5 s tolerance (POSIX has no cheap kernel
+  creation-time oracle). Same fail-closed direction as Windows: proof
+  missing means refuse, never guess.
 - A single Python process, two threads per in-flight stream: fine for tens
   of concurrent agents, not a public endpoint.
 
@@ -192,8 +216,9 @@ Copyright 2026 Romi-AILab.
 - 金鑰進出的唯一門是 `router/router.py --set-key`(DPAPI 加密落盤)。
 - 朋友鏡像應得的檔案集合 = `audit_package.py` 的白名單,**集合等式**,不多不少。
 - **行尾**:`.gitattributes` 把 `!-start.bat` 鎖定為 checkout 必 CRLF(cmd 的
-  硬要求)、`.py` 與 `LICENSE` 必 LF——朋友拿到什麼形態是 repo 的性質,不取決
-  於各人机器的 `core.autocrlf`。
+  硬要求)、`.py`/`LICENSE`/`*.sh`/`*.command` 必 LF——shebang 檔的 CR 會死在
+  exec 之前——朋友拿到什麼形態是 repo 的性質,不取決
+  於各人機器的 `core.autocrlf`。
 
 **版本與發行列車**:router 升級改 `router/router.py` 的 `VERSION` → tag
 `vX.Y.Z`;monitor 升級改 `monitor/rmon.py` 的 `VERSION` → tag `rmon-X.Y.Z`
@@ -202,7 +227,7 @@ Copyright 2026 Romi-AILab.
 更早的獨立 repo 歷史不在此樹,版本/tag 序列本身連續。
 
 **給朋友(鏡像/自用)**:clone 後 `router/` 照
-[router/README.md](router/README.md) 快速開始;整組一條龍雙擊根目錄
-`!-start.bat`(委派 `monitor/launch.py go`;`monitor/!-start.bat` 保留,兩者
-等價)。兩包同一棵樹時面板自動找到 router;只要一包,複製那個子資料夾走
+[router/README.md](router/README.md) 快速開始;整組一條龍:Windows 雙擊根目錄
+`!-start.bat`、macOS/Linux 雙擊根目錄 `start.command`(皆委派
+`monitor/launch.py go`;`monitor/!-start.bat` 保留,與之等價)。兩包同一棵樹時面板自動找到 router;只要一包,複製那個子資料夾走
 也照常單獨運作。

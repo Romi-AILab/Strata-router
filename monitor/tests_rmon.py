@@ -112,8 +112,15 @@ def mk_prev(model, ts=None):
             "requests": model.get("requests"), "started_at": model.get("started_at"),
             "ledger_total": (model.get("ledger") or {}).get("total"),
             "ledger_streak": (model.get("ledger") or {}).get("streak"),
+            "hist": list(model.get("hist") or []),
+            "events_log": list(model.get("events_log") or []),
+            # DV-R30/L1b: 承載欄位含持有鏈 tok_disp/tok_at -- fixture 與生產門同形,
+            # 否則鎖永遠在看一個生產不存在的持久化形態(那正是 P1 的盲區)。
             "boxes": [{"id": b["id"], "requests": b.get("box_requests"),
-                       "bytes_out": b.get("bytes_out")} for b in model["boxes"]]}
+                       "bytes_out": b.get("bytes_out"), "state": b.get("state"),
+                       "migrations_from": b.get("migrations_from"),
+                       "tok_disp": b.get("tok_disp"), "tok_at": b.get("tok_at")}
+                      for b in model["boxes"]]}
 
 
 def base_cfg():
@@ -152,9 +159,11 @@ class Test38Compat(unittest.TestCase):
 
 
 class TestZeroPostStructure(unittest.TestCase):
-    WHITELIST = {"argparse", "http.client", "hashlib", "json", "os", "re",
+    WHITELIST = {"argparse", "http.client", "hashlib", "json", "math", "os", "re",
                  "shutil", "socket", "sys", "time", "unicodedata",
                  "ctypes", "msvcrt"}   # html/webbrowser 已依使用者指示永久移出(見 TestNoWebSurface)
+    # math 具名入列 DV-R29/L2:僅 _pick_float 的 isfinite(讀者側 finite 門) -- 純標準庫、
+    # 無網路無副作用:白名單守的是面向滲透,不是計數
 
     def _src(self, name):
         with open(os.path.join(HERE, name), "r", encoding="utf-8") as fh:
@@ -345,7 +354,9 @@ class TestPresence(unittest.TestCase):
         self.assertEqual(m["boxes"], [])
         self.assertEqual(m["ledger"]["light"], "gray")
         self.assertIn("缺欄", m["ledger"]["why"])
-        self.assertIn("預熱中", render_text(m))
+        _t = render_text(m)
+        self.assertNotIn("tok/s", _t)                   # F4:空快照不編速率(預熱句隨估算腿退主屏)
+        self.assertIn("帳目", _t)                        # 灰態必說話(零敘事只給綠/運動態)
 
     def test_v1213_shape_degrades_honestly(self):
         box = mk_box(require_idle=True, reported_age_s=60.0, v14=False, avg_ttfb=0.5)
@@ -382,7 +393,9 @@ class TestTokSEst(unittest.TestCase):
         self.assertIsNone(m0["tok_s_est"])
         m = rmon.build(s2, mk_prev(m0), 1010.0)
         self.assertEqual(m["tok_s_est"], 400.0)          # (17000-1000)/10/4
-        self.assertIn("估算:字節/4", render_text(m))
+        # F4 re-anchor: tok_s_est stays in the MODEL (/converged 判讀腿) but
+        # the 估算:字節/4 wording left the main screen with the owner's ruling
+        # -- TestPanelV2 owns the ban now; here the arithmetic is what locks.
 
     def test_negative_delta_dropped(self):
         box = mk_box(stats={"requests": 1, "bytes_out": 100})
@@ -431,6 +444,1005 @@ class TestTokSEst(unittest.TestCase):
                 "boxes": [{"id": "local", "requests": 3, "bytes_out": 4000}]}
         m = rmon.build(snap, prev, 1000.0)
         self.assertIsNone(m["tok_s_est"])
+
+
+class TestLiveBytesS(unittest.TestCase):           # DV-R28/F4 re-anchor:即時腿只說位元組率
+    """F4(主人驗收判死 61x):live_tok_s(bytes/4 冒充 tok/s)退役為 live_bytes_s。
+    tok/s 口徑的唯一來源=盒自報 decode_tok_s;面板 headline 在生成中只印盒實測,
+    盲盒只印誠實位元組率,空置不印數字。"""
+
+    def test_box_field_and_model_sum(self):
+        b1 = mk_box(bid="a"); b1["live_bytes_s"] = 3000.0
+        b2 = mk_box(bid="b"); b2["live_bytes_s"] = None
+        b3 = mk_box(bid="c")                       # 較舊 router:欄位整個不存在
+        m = rmon.build(mk_stats(boxes=[b1, b2, b3]), None, 1000.0)
+        self.assertEqual(m["boxes"][0]["live_bytes_s"], 3000.0)
+        self.assertIsNone(m["boxes"][1]["live_bytes_s"])   # 明示 None(盲)= 保持 None
+        self.assertIsNone(m["boxes"][2]["live_bytes_s"])   # 缺欄=盲,不崩潰(加性欄位律)
+        self.assertEqual(m["live_bytes_s"], 3000.0)        # 艦隊值=非盲盒求和
+        self.assertNotIn("live_tok_s", m)                  # 舊口徑名在模型面也已死
+
+    def test_all_blind_is_none(self):
+        b1 = mk_box(bid="a"); b1["live_bytes_s"] = None
+        m = rmon.build(mk_stats(boxes=[b1]), None, 1000.0)
+        self.assertIsNone(m["live_bytes_s"])               # 全盲=None:缺席是陳述,不是 0
+
+    def test_nonnumeric_is_refused(self):
+        b1 = mk_box(bid="a"); b1["live_bytes_s"] = "123"   # 字串數字不准混入(_pick_float 家風)
+        m = rmon.build(mk_stats(boxes=[b1]), None, 1000.0)
+        self.assertIsNone(m["boxes"][0]["live_bytes_s"])
+        self.assertIsNone(m["live_bytes_s"])
+
+    def test_diagnose_json_carries_live(self):
+        with open(os.path.join(rmon.my_dir(), "rmon.py"), "r", encoding="utf-8") as fh:
+            src = fh.read()
+        seg = src[src.index("def do_diagnose"):src.index("def _replay_ticks")]
+        self.assertIn("live_bytes_s", seg)                 # /converged 讀的 JSON 帶誠實位元組率
+        self.assertNotIn("live_tok_s", seg)
+
+
+class TestPanelV2(unittest.TestCase):             # DV-R28/F4(主人判死「更難懂+數據有問題」):面板重新定義
+    """存在表落地(charter 2026-12-09):主屏每項資訊自證一個決策;
+    估算口徑(字節/4、轉發估算、schema、帳目拍、盒自報總載入、p95)退 -v 或死;
+    生成中 headline 唯一 tok/s=盒實測;盲盒誠實 KB/s;空置不印數字;
+    找回=算力趨勢 sparkline + failover/恢復 事件行。"""
+
+    def _model(self, boxes=None, prev=None, t=1000.0):
+        return rmon.build(mk_stats(boxes=boxes if boxes is not None else [mk_box()]),
+                          prev, t)
+
+    def _busy(self, tok=26.2, live=None):
+        # v14=False:不让 mk_box 的 v14 尾巴把自報速率改寫成 fixture 默認值
+        # F6(DV-R29):生成中畫面速率的合法來源=tok_s_now(盒自報秒級);decode_tok_s
+        # (每單均值)在此只以殘值存在 -- 有秒級時它不許上屏,無秒級時只准活在具名句。
+        rep = {"serving": 1.0, "queued": 0.0, "tok_s_now": tok, "decode_tok_s": 30.0,
+               "box_uptime_s": 3601, "gpu_util_pct": 75}
+        b = mk_box(bid="local", reported=rep, v14=False)
+        if live is not None:
+            b["live_bytes_s"] = live
+        return b
+
+    def _blind_busy(self, live=3000.0):
+        rep = {"serving": 1.0, "queued": 0.0}          # 不報 decode 的盲盒(非 Strata 形)
+        b = mk_box(bid="local", reported=rep, v14=False)
+        b["live_bytes_s"] = live
+        return b
+
+    # ---- 正確性(headline 唯一來源律;F6 re-anchor:生成中的唯一速源=秒級槽)
+    def test_headline_busy_uses_box_truth_only(self):
+        out = render_text(self._model(boxes=[self._busy(26.2, live=9000.0)]))
+        self.assertIn("生成中 26.2 tok/s(盒實測·秒級)", out)
+        self.assertNotIn("9000", out.split("事件")[0].replace("26.2", ""),
+                         "盲盒位元組數不得混進已知真值的 headline")
+        self.assertNotIn("生成中 30", out)               # F6:每單均值永不冒充生成中現速
+
+    def test_headline_blind_busy_is_honest_byte_rate(self):
+        out = render_text(self._model(boxes=[self._blind_busy(3000.0)]))
+        # R30(主人令:正常路徑不標不知道):兜底句只說它在說的事——轉發位元組率,
+        # 不再附「未報」指責式括號(token 速率狀態住在各盒列,頭列零敘事贅語)。
+        self.assertIn("生成中 轉發 2.9 KB/s", out)
+        self.assertNotIn("各生成盒未報秒級速率", out)   # 舊括號退場(非子串過關)
+        self.assertNotIn("750", out)                    # 3000/4 的舊口徑不可能出現
+
+    def test_idle_headline_prints_no_number(self):
+        out = render_text(self._model())                 # mk_box 默認 serving=0 空置
+        head_ln = [ln for ln in out.splitlines() if ln.startswith("算力")]
+        self.assertTrue(head_ln)
+        self.assertIn("空閒", head_ln[0])
+        self.assertNotIn("tok/s", head_ln[0])            # 空置行不冒充任何速率
+
+    def test_estimated_calibers_banned_from_main(self):
+        m = self._model(boxes=[self._busy(26.2, live=9000.0)])
+        out = render_text(m)
+        for tok in ("tok/s(生成中:轉發字節/4", "tok/s(router 轉發估算", "估算:字節/4",
+                    "即時 ≈", "盒自報總載入", "p95", "GPU ", "盒上線", "schema@"):
+            self.assertNotIn(tok, out, "退役口徑回到了主屏:%s" % tok)
+
+    def test_demoted_telemetry_returns_only_on_verbose(self):
+        b = mk_box()
+        b["reported"]["serving"] = 1.0
+        m = self._model(boxes=[b])
+        main = render_text(m)
+        for tok in ("GPU ", "盒上線", "p95", "schema@"):
+            self.assertNotIn(tok, main, "降級資訊漏回主畫面:%s" % tok)   # 主畫面零降級(RED 面)
+        out = render_text(m, verbose=True)
+        for tok in ("GPU 75%", "盒上線", "p95", "schema@"):
+            self.assertIn(tok, out, "-v 沒把贏來的資訊加映回來:%s" % tok)
+
+    def test_ledger_narrative_hidden_when_healthy(self):
+        st = mk_stats()                                   # Σ=requests:帳目合的綠基準
+        m1 = rmon.build(st, None, 1000.0)                 # 灰(首拍)
+        m2 = rmon.build(st, mk_prev(m1), 1002.0)          # 運動(靜止 2 拍)
+        m3 = rmon.build(st, mk_prev(m2), 1004.0)          # 綠(第 3 拍仍靜止且 Σ 合)
+        self.assertEqual((m3.get("ledger") or {}).get("light"), "green")
+        out = render_text(m3)
+        self.assertNotIn("帳目", out)                    # 綠/運動態:零敘事
+        self.assertNotIn("靜止", out)
+
+    def test_ledger_warning_survives_when_untrustworthy(self):
+        m = self._model(boxes=[mk_box()], )
+        st = mk_stats(drop=["new_placements", "aborted_streaming"])   # 強制造灰/失配態
+        m = rmon.build(st, None, 1000.0)
+        out = render_text(m)
+        light = (m.get("ledger") or {}).get("light")
+        self.assertIn(light, ("gray", "red"),
+                      "fixture 沒造出灰/紅態,本鎖淪為空轉")   # 鎖自己的防空轉
+        self.assertIn("帳目", out)                   # 不可信必 Speaking
+        self.assertTrue("不可信" in out or "不驗" in out)
+
+    # ---- 找回的資訊
+    def test_sparkline_honesty_none_and_series(self):
+        m1 = self._model(boxes=[self._busy(20.0)], t=1000.0)
+        m2 = self._model(boxes=[self._busy(60.0)], prev=m1, t=1001.0)
+        m3 = self._model(boxes=[self._busy(40.0)], prev=m2, t=1002.0)
+        out = render_text(m3)
+        self.assertGreaterEqual(len([h for h in (m3.get("hist") or []) if h is not None]), 2)
+        self.assertTrue(any(g in out for g in "▁▂▃▄▅▆▇█"), "算力趨勢 sparkline 未出現")
+
+    def test_sparkline_absent_without_history(self):
+        # 範疇=趨勢只活在算力列(box 列的首字柱/在飛柱是別把尺,不受本鎖管)
+        head_ln = [ln for ln in render_text(self._model()).splitlines()
+                   if ln.startswith("算力")]
+        self.assertTrue(head_ln)
+        for g in "▂▃▄▅▆▇":                               # 空/首拍不准畫出假趨勢
+            self.assertNotIn(g, head_ln[0])
+
+    # ---- DV-R29/F6:兩把尺、兩個槽(主人錨點:面板生成中必須說盒的秒級數) ----
+    def test_f6_busy_headline_is_instant_not_average(self):
+        b = mk_box(bid="local", v14=False,
+                   reported={"serving": 1.0, "queued": 0.0,
+                             "tok_s_now": 55.0, "decode_tok_s": 30.0})
+        out = render_text(self._model(boxes=[b]))
+        self.assertIn("生成中 55 tok/s(盒實測·秒級)", out)
+        self.assertIn("生成 55 tok/s(盒實測·秒級)", out)
+        self.assertNotIn("生成中 30", out)               # 均值永不冒充 NOW
+        self.assertNotIn("生成 30", out)
+
+    def test_f6_busy_blind_to_instant_names_the_average(self):
+        b = mk_box(bid="local", v14=False,
+                   reported={"serving": 1.0, "queued": 0.0, "decode_tok_s": 30.0})
+        out = render_text(self._model(boxes=[b]))
+        # R30:同一指控換語不換牙 busy 只標階段,均值只准具名殘值;
+        # 退場詞族(未報/問不到/不知道)在本路徑零出現=主人律的本鎖。
+        self.assertIn("生成中", out)
+        self.assertIn("上一單均值 30 tok/s(盒實測)", out)
+        self.assertNotIn("生成中 30", out)
+        self.assertNotIn("生成 30 tok/s", out)
+        for banned in ("未報", "問不到", "不知道"):
+            self.assertNotIn(banned, out)
+
+    def test_f6_fleet_sum_counts_instant_only(self):
+        a = mk_box(bid="a", v14=False,
+                   reported={"serving": 1.0, "queued": 0.0,
+                             "tok_s_now": 55.0, "decode_tok_s": 30.0})
+        b = mk_box(bid="b", v14=False,
+                   reported={"serving": 1.0, "queued": 0.0, "decode_tok_s": 40.0})
+        m = self._model(boxes=[a, b])
+        out = render_text(m)
+        self.assertEqual(m["boxes"][0]["tok_s_now"], 55.0)
+        self.assertIsNone(m["boxes"][1]["tok_s_now"])    # 缺欄=盲(加性欄位律:舊 router 不破)
+        self.assertEqual(m["head_tok_s"], 55.0)          # 艦隊求和只加秒級槽
+        self.assertEqual(m["head_unreported_n"], 1)
+        self.assertIn("另有 1 盒速率未入和", out)   # R30:範圍限定式(精確,非「不知道」)
+        self.assertNotIn("生成中 40", out)               # 盲盒的均值不許假入現速
+
+    def test_f6_nonnumeric_instant_refused(self):
+        b = mk_box(bid="local", v14=False,
+                   reported={"serving": 1.0, "queued": 0.0, "tok_s_now": "55"})
+        m = self._model(boxes=[b])
+        self.assertIsNone(m["boxes"][0]["tok_s_now"])    # _pick_float 家風:字串數字不准混入
+        self.assertIsNone(m["head_tok_s"])
+
+    def test_f6_diagnose_json_carries_instant(self):
+        with open(os.path.join(rmon.my_dir(), "rmon.py"), "r", encoding="utf-8") as fh:
+            src = fh.read()
+        seg = src[src.index("def do_diagnose"):src.index("def _replay_ticks")]
+        self.assertIn("tok_s_now", seg)                  # /converged 判讀腿看得到秒級槽
+
+    def test_failover_event_row_recovered(self):
+        b_up = mk_box(bid="local", state="healthy")
+        m1 = self._model(boxes=[b_up], t=1000.0)
+        b_dn = mk_box(bid="local", state="down")
+        m2 = self._model(boxes=[b_dn], prev=m1, t=1065.0)
+        out = render_text(m2)
+        self.assertIn("事件", out)
+        self.assertIn("地端", out)
+        self.assertGreaterEqual(len(m2.get("events_log") or []), 1)
+        ev = (m2.get("events_log") or [])[-1]
+        self.assertIn(ev.get("kind"), ("down", "state"))
+        self.assertEqual(ev.get("id"), "local")
+
+
+class TestWizard(unittest.TestCase):                     # DV-R28/F2:一鍵啟動精靈(空白新環境,單入口設定)
+    """RED-first:F2 的 W0-W5 全形鎖。驅動方式=在進程內把 STRATA_ROUTER_DIR 指向
+    temp 假 router 目錄(router.py 樁 + router.remote.example.json 樣板),stdin 以
+    腳本佇列餵;金鑰一律走「把手交出去」設計 -- launch.py 自己從不收金鑰(getpass
+    缺席=結構鎖),門由 router.py --set-key 子程序自己開。"""
+
+    FIXTURE_EXAMPLE = {                                  # 縮小但同形的公開樣板(無祕密)
+        "listen": "127.0.0.1", "port": 8088,
+        "backends": [{"id": "local", "url": "http://127.0.0.1:8000", "probe_model": "m",
+                      "priority": 0, "max_inflight": 2, "require_idle": False,
+                      "backend_api_key": ""}],
+        "sticky_ttl": 21600, "connect_timeout": 5.0, "read_timeout": 3600.0,
+        "status_interval": 1.0, "log_level": "INFO", "smart": {"smart_place": False},
+    }
+
+    def setUp(self):
+        self.rdir = tempfile.mkdtemp(prefix="f2-router-")
+        with open(os.path.join(self.rdir, "router.py"), "w", encoding="utf-8") as fh:
+            fh.write("VERSION = '9.9.9'\n")
+        with open(os.path.join(self.rdir, "router.remote.example.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(self.FIXTURE_EXAMPLE, fh)
+        self.cfgj = os.path.join(self.rdir, "router.json")
+        self.keysj = os.path.join(self.rdir, "router.keys.json")
+        # 活盒:ephemeral port HTTP server(記方法 -> 零 POST 鎖)
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self.seen = []
+        outer = self
+
+        class _H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                outer.seen.append("GET")
+                bd = b'{"data": []}'
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(bd)))
+                self.end_headers()
+                self.wfile.write(bd)
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        self.live_port = self.srv.server_address[1]
+        self.live_url = "http://127.0.0.1:%d" % self.live_port
+        self.dead_url = "http://127.0.0.1:%d" % closed_port()
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self._undo = []
+        self._env = []
+
+    def tearDown(self):
+        for obj, name, old in reversed(self._undo):
+            if old == "<absent>":
+                try:
+                    delattr(obj, name)
+                except AttributeError:
+                    pass
+            else:
+                setattr(obj, name, old)
+        for k, old in self._env:
+            if old is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old
+        try:
+            self.srv.shutdown()
+            self.srv.server_close()
+        except Exception:
+            pass
+        shutil.rmtree(self.rdir, ignore_errors=True)
+
+    def _setp(self, obj, name, val):
+        self._undo.append((obj, name, getattr(obj, name, "<absent>")))
+        setattr(obj, name, val)
+
+    def _env_set(self, k, v):
+        self._env.append((k, os.environ.get(k)))
+        os.environ[k] = v
+
+    def _script(self, *lines):
+        q = list(lines)
+        fn = builtins.input
+
+        def _inp(prompt=""):
+            if not q:
+                raise EOFError()
+            return q.pop(0)
+        self._undo.append((builtins, "input", builtins.input))
+        builtins.input = _inp
+        self.q = q
+        return fn
+
+    def _run(self):
+        fn = getattr(launch, "run_setup_wizard", None)
+        self.assertIsNotNone(fn, "run_setup_wizard ABSENT -- F2 精靈未落地(RED 預期)")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fn()
+        return rc, buf.getvalue()
+
+    def _cfg_out(self):
+        with open(self.cfgj, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    # ---- W1-W3 主幹:收端點 -> 探活 -> 寫檔(以範例形為底,未問欄位原樣保留)
+    def test_happy_path_writes_collected_pair(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        self._script("A %s" % self.live_url, "B %s" % self.dead_url, "", "n", "n")
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out[-400:])
+        cfg = self._cfg_out()
+        ids = [b["id"] for b in cfg["backends"]]
+        urls = [b["url"] for b in cfg["backends"]]
+        self.assertEqual(ids, ["A", "B"])
+        self.assertEqual(urls, [self.live_url, self.dead_url])
+        for b in cfg["backends"]:                        # 金鑰零收集:欄位不得帶著 key 出現
+            self.assertTrue(b.get("backend_api_key", "") == "")
+            self.assertEqual(b["max_inflight"], 2)       # 範例非問欄位原樣帶入
+        self.assertEqual(cfg["port"], 8088)
+        self.assertEqual(cfg["sticky_ttl"], 21600)       # 精靈 configure,不重新發明
+        self.assertIn("smart", cfg)
+        self.assertIn("在線", out)                        # 活盒誠實行(HTTP 200)
+        self.assertIn("連不上", out)                      # 死盒誠實行(不中止 = Mac 單端點的一天)
+        self.assertFalse(os.path.exists(self.keysj))     # 全跳過金鑰 = 金鑰檔不存在
+        self.assertEqual(sorted(set(self.seen)), ["GET"])  # 探活零 POST(本殼紅線)
+        self.assertEqual(self.q, [], "精靈多讀了輸入:剩 %r" % (self.q,))
+
+    # ---- W4 金鑰門:argv 精確、把手交出(stdio 繼承)、寫檔先於門(門認 id 要真設定)
+    def test_key_handoff_argv_inherits_console(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        cap = {}
+
+        class _P:
+            def __init__(self, cmd, **kw):
+                cap["cmd"] = list(cmd)
+                cap["kw"] = kw
+                self.pid = 424242
+
+            def wait(self):
+                return 0
+        self._setp(launch.subprocess, "Popen", _P)
+        self._script("A %s" % self.live_url, "", "y")
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out[-400:])
+        self.assertEqual(cap["cmd"], [sys.executable, os.path.join(self.rdir, "router.py"),
+                                      "--config", self.cfgj, "--set-key", "A"])
+        for redir in ("stdin", "stdout", "stderr"):      # 隱藏輸入框開在同窗:不得接管任何一股
+            self.assertNotIn(redir, cap["kw"], "金鑰門被接管了 %s -- 把手設計走樣" % redir)
+        self.assertEqual(cap["kw"].get("cwd"), self.rdir)
+        self.assertTrue(os.path.exists(cap["cmd"][cap["cmd"].index("--config") + 1]),
+                        "門先於寫檔:router.json 尚未存在就開門 -> set_key 認不得新 id")
+        self.assertIn("金鑰門結束", out)
+        with open(os.path.join(launch.rmon.my_dir(), "launch.py"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertNotIn("getpass", src)                 # 結構鎖:本殼自己永遠不收金鑰
+        self.assertEqual(self.q, [], "精靈多讀了輸入:剩 %r" % (self.q,))
+
+    # ---- 拒寫路徑一:精靈進行中 router.json 冒出來 -> 印法、一字不動、零寫入
+    def test_midwiz_appearance_refuses_preserving_bytes(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+
+        def _probe_and_appear(url, timeout=3.0):
+            with open(self.cfgj, "w", encoding="utf-8") as fh:
+                fh.write('{"SENTINEL": "not-mine"}')
+            return True, "HTTP 200"
+        self._setp(launch, "_probe_url", _probe_and_appear)
+        self._script("A http://127.0.0.1:9", "", "n")
+        rc, out = self._run()
+        self.assertNotEqual(rc, 0)
+        with open(self.cfgj, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), '{"SENTINEL": "not-mine"}')   # 既存位元組原封不動
+        self.assertIn("不改寫", out)
+        self.assertIn("router.json", out)
+        self.assertFalse(os.path.exists(self.keysj))     # 拒寫即收工:金鑰一步都不該問
+        self.assertEqual(self.q, ["n"], "拒寫後仍往下問了金鑰(順序鎖)")
+
+    # ---- 拒寫路徑二:全部連不上 + 答 n -> 印法則、零寫入
+    def test_all_deaf_answer_n_writes_nothing(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        self._setp(launch, "_probe_url", lambda url, timeout=3.0: (False, "refused"))
+        self._script("A http://127.0.0.1:9", "B http://127.0.0.1:10", "", "n")
+        rc, out = self._run()
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(os.path.exists(self.cfgj))
+        self.assertFalse(os.path.exists(self.keysj))
+        self.assertIn("繼續", out)                        # 全部連不上 = 一次性的勸告問句
+        self.assertEqual(self.q, [])
+
+    def test_all_deaf_answer_y_still_writes(self):       # 端點睡著不是拒賣理由(主人明示的一天)
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        self._setp(launch, "_probe_url", lambda url, timeout=3.0: (False, "refused"))
+        self._script("A http://127.0.0.1:9", "B http://127.0.0.1:10", "", "y", "n", "n")
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out[-400:])
+        self.assertEqual([b["id"] for b in self._cfg_out()["backends"]], ["A", "B"])
+        self.assertIn("繼續", out)
+        self.assertEqual(self.q, [])
+
+    # ---- 輸入誠實:空收列表 -> 至少一個;兩輪壞形 -> 印格式後重問
+    def test_reask_on_bad_shape_and_min_one(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        self._script("", "oops", "A notaurl", "A %s" % self.live_url, "", "n")
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out[-400:])
+        self.assertIn("至少", out)
+        self.assertGreaterEqual(out.count("格式不符"), 2)
+        cfg = self._cfg_out()
+        self.assertEqual([b["id"] for b in cfg["backends"]], ["A"])
+        self.assertEqual(self.q, [])
+
+    def test_https_scheme_accepted(self):                # 遠端端點常見 https:收得下、帶得進設定
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        self._setp(launch, "_probe_url", lambda url, timeout=3.0: (True, "HTTP 200"))
+        self._script("A http://127.0.0.1:9", "H https://127.0.0.1:10", "", "n", "n")
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out[-400:])
+        self.assertIn("https://127.0.0.1:10",
+                      [b["url"] for b in self._cfg_out()["backends"]])
+
+    # ---- go 接線:只在「本機會起 + 無 router.json + 真終端」時進精靈;其餘位元級不變
+    def _console_patches(self, tty=True):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        cfg = {"host": "127.0.0.1", "port": 8088, "interval": 1.0}
+        self._setp(launch, "_cfg_or_default", lambda: dict(cfg))
+        self._setp(launch, "healthz", lambda timeout=2.0: (False, None, "refused"))
+        self._setp(launch, "_stdin_tty", lambda: tty)
+        self._setp(launch, "make_watch", lambda c, i: None)
+        self._setp(launch.rmon, "do_live", lambda *a, **k: None)
+        self._setp(launch, "_run_rmon", lambda args: None)
+        self.calls = []
+        self._setp(launch, "do_start", lambda *a, **k: self.calls.append("do_start"))
+
+    def test_go_hooks_wizard_when_blank(self):
+        self._console_patches()
+        self._setp(launch, "run_setup_wizard", lambda: self.calls.append("wizard") or 0)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            launch.run_console()
+        self.assertEqual(self.calls, ["wizard", "do_start"])   # 精靈成功 -> 續走既有啟動,同窗
+
+    def test_go_never_calls_wizard_when_config_exists(self):
+        self._console_patches()
+        with open(self.cfgj, "w", encoding="utf-8") as fh:
+            fh.write('{"NEVER": "READ"}')
+
+        def boom():
+            raise AssertionError("既有環境絕不進精靈")
+        self._setp(launch, "run_setup_wizard", boom)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            launch.run_console()
+        self.assertEqual(self.calls, ["do_start"])
+
+    def test_go_noninteractive_never_enters_wizard(self):   # 管線/排程/CI:行為與今日位元級同
+        self._console_patches(tty=False)
+
+        def boom():
+            raise AssertionError("非互動 stdin 絕不進精靈")
+        self._setp(launch, "run_setup_wizard", boom)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            launch.run_console()
+        self.assertEqual(self.calls, ["do_start"])
+
+
+class TestWizardHostileUrls(TestWizard):        # DV-R28/L1b-1:typo 類 URL 不准殺掉精靈窗口
+    """敵意 URL 家族(L1-b 實測曾以裸 traceback 逃出 run_console):壞 IPv6 在
+    validation 的 urlsplit 就 raise;非數字 port 與控制字节由 urlsplit 放行、在
+    探活炸。法=三形一律誠實句+重問,精靈繼續走;fail-closed 零寫入照守。
+    (驅動與紅線承繼 TestWizard:temp 假 router 目錄、GET-only、金鑰零經手。)"""
+
+    def test_hostile_url_shapes_refused_reask_never_raise(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        self._script("A http://[::1",                           # ValueError: Invalid IPv6 URL
+                     "B http://127.0.0.1:9999 x",               # 探活炸 InvalidURL(nonnumeric port)
+                     "C http://127.0.0.1:9999/\x00",            # 探活炸 InvalidURL(control characters)
+                     "", "n")                                   # 收束 -> B,C 全連不上 -> 離開
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out[-400:])
+        self.assertFalse(os.path.exists(self.cfgj), "全聾離開路徑竟寫了檔?")
+        self.assertIn("格式不符", out)                          # 壞形 = 誠實句+重問家風
+        self.assertIn("連不上", out)                            # 探活逃逸 = 收斂進聾類(盒行照印)
+        self.assertNotIn("Traceback", out)
+
+
+class TestPanelVerbose(unittest.TestCase):      # DV-R28/F3b(主人令:每個資訊有其存在意義;L1a-10):降級落地
+    """默認面板(再寬也不收)不再掛 GPU % 與 盒上線;明確 -v/--verbose 才加映。
+    內部儀表(cap_slots/t_bar/inflation/estimator_mode/feed_blind)= keep-out:
+    任何模式下都不得出現在面板輸出(預防鎖,入場即綠照帳)。"""
+
+    def _model(self):
+        return rmon.build(mk_stats(boxes=[mk_box()]), None, 1000.0)
+
+    def test_default_wide_panel_hides_demoted_rows(self):
+        out = render_text(self._model(), width=200)
+        self.assertNotIn("GPU ", out)
+        self.assertNotIn("盒上線", out)
+
+    def test_verbose_door_adds_both_rows(self):
+        out = render_text(self._model(), width=200, verbose=True)
+        self.assertIn("GPU 75%", out)
+        self.assertIn("盒上線", out)
+
+    def test_internal_telemetry_keepout_both_modes(self):
+        m = self._model()
+        m["cap_slots"] = 9
+        m["feed_blind"] = True
+        m["estimator_mode"] = "x"
+        for b in m["boxes"]:
+            b["t_bar_ms"] = 1
+            b["inflation"] = 2.0
+        for kw in ({}, {"verbose": True}):
+            out = render_text(m, width=200, **kw)
+            for tok in ("cap_slots", "t_bar", "inflation", "estimator_mode", "feed_blind"):
+                self.assertNotIn(tok, out, "keep-out 破了(%s 見於 %s)" % (tok, kw or "default"))
+
+
+class TestReplayMissing(unittest.TestCase):     # DV-R28/L1b-2:--replay 缺檔走具名句(與損壞腿對稱)
+    def test_missing_replay_file_named_sentence(self):
+        missing = os.path.join(tempfile.gettempdir(),
+                               "rmon-definitely-absent-%d.jsonl" % os.getpid())
+        self.assertFalse(os.path.exists(missing))
+        try:
+            rc = rmon.main(["--replay", missing])
+            self.fail("missing file must SystemExit with named sentence, got rc=%r" % (rc,))
+        except SystemExit as exc:
+            self.assertIn("replay 檔讀不進去", str(exc.code or ""))
+
+
+class TestEndpointAdmin(unittest.TestCase):       # DV-R28/F5(主人令:端點管理併入 1.2.0):[A] 門
+    """只附加鎖族:寫後其餘 box 每一欄位元級語義不變、壞檔拒辦絕不修復、
+    tmp+replace 原子、名稱重複/刪最後一個/查無 具名拒收、金鑰只過 --set-key 把手、
+    門永不碰正在跑的 router(重載=[K]->[S])。隔離=STRATA_ROUTER_DIR 假樹,同精靈家風。"""
+
+    def setUp(self):
+        self.rdir = tempfile.mkdtemp(prefix="strata-A-")
+        self.cfgj = os.path.join(self.rdir, "router.json")
+        self.keysj = os.path.join(self.rdir, "router.keys.json")
+        with open(os.path.join(self.rdir, "router.py"), "w", encoding="utf-8") as fh:
+            fh.write("# stub: the key door is a SUBPROCESS; this file only needs to exist\n")
+        self.base_cfg = {"listen": "127.0.0.1", "port": 8088,
+                         "backends": [{"id": "A", "url": "http://127.0.0.1:9",
+                                       "probe_model": "m", "priority": 0,
+                                       "max_inflight": 2, "require_idle": True,
+                                       "backend_api_key": ""},
+                                      {"id": "B", "url": "http://127.0.0.1:9",
+                                       "probe_model": "m2", "priority": 1,
+                                       "max_inflight": 3, "require_idle": False,
+                                       "backend_api_key": ""}],
+                         "sticky_ttl": 21600, "smart": {"smart_place": False}}
+        with open(self.cfgj, "w", encoding="utf-8") as fh:
+            json.dump(self.base_cfg, fh, indent=2, ensure_ascii=False)
+        with open(self.keysj, "w", encoding="utf-8") as fh:
+            fh.write("SENTINEL-KEYS-NOT-TOUCHED")
+        self._env = []
+        # live probe target: answers GET (any path) 200 -- probe reads /v1/models
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _Ok(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"data":[]}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Ok)
+        self._srv = srv
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.live_url = "http://127.0.0.1:%d" % srv.server_address[1]
+        self.dead_url = "http://127.0.0.1:9"
+
+    def tearDown(self):
+        for k, old in self._env:
+            if old is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old
+        try:
+            self._srv.shutdown(); self._srv.server_close()
+        except Exception:
+            pass
+        shutil.rmtree(self.rdir, ignore_errors=True)
+
+    def _env_set(self, k, v):
+        self._env.append((k, os.environ.get(k)))
+        os.environ[k] = v
+
+    def _script(self, *lines):
+        q = list(lines)
+
+        def _inp(prompt=""):
+            if not q:
+                raise EOFError()
+            item = q.pop(0)
+            return item() if callable(item) else item  # 可呼應項目=先擲副作用再交出行(中途偷改鎖用)
+        self._undo_input = builtins.input
+        builtins.input = _inp
+        self.q = q
+
+    def _run(self):
+        fn = getattr(launch, "run_endpoint_admin", None)
+        if fn is None:
+            builtins.input = self._undo_input
+            self.fail("run_endpoint_admin ABSENT -- F5 未落地(RED 預期)")
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                fn()
+        finally:
+            builtins.input = self._undo_input
+        return buf.getvalue()
+
+    def _bytes(self):
+        with open(self.cfgj, "rb") as fh:
+            return fh.read()
+
+    def _cfg(self):
+        with open(self.cfgj, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_list_shows_ids(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        self._script("q")
+        out = self._run()
+        self.assertIn("A", out)
+        self.assertIn("B", out)
+
+    def test_add_appends_others_byte_identical(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        before = {b["id"]: b for b in self._cfg()["backends"]}
+        top_before = {k: v for k, v in self._cfg().items() if k != "backends"}
+        self._script("a", "C %s" % self.live_url, "n", "q")
+        out = self._run()
+        cfg = self._cfg()
+        ids = [b["id"] for b in cfg["backends"]]
+        self.assertEqual(ids, ["A", "B", "C"], out[-400:])
+        after = {b["id"]: b for b in cfg["backends"]}
+        for bid in ("A", "B"):
+            self.assertEqual(after[bid], before[bid], "只附加律破了:%s 被動過" % bid)
+        self.assertNotIn("backend_api_key", after["C"])   # 金鑰只有一個門
+        self.assertEqual({k: v for k, v in cfg.items() if k != "backends"}, top_before)
+        self.assertIn("在線", out)
+        self.assertIn("[K]", out)
+        self.assertIn("重載", out)
+        self.assertFalse([p for p in os.listdir(self.rdir) if p.endswith(".tmp")])
+        with open(self.keysj, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "SENTINEL-KEYS-NOT-TOUCHED")
+
+    def test_add_dead_box_requires_yes_abort_writes_nothing(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        snap = self._bytes()
+        self._script("a", "D %s" % self.dead_url, "n", "q")
+        out = self._run()
+        self.assertIn("連不上", out)
+        self.assertEqual(self._bytes(), snap, "答非 y 卻寫了檔")
+        self.assertEqual([b["id"] for b in self._cfg()["backends"]], ["A", "B"])
+
+    def test_add_dead_box_yes_lands_with_honest_line(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        self._script("a", "D %s" % self.dead_url, "y", "n", "q")
+        out = self._run()
+        self.assertEqual([b["id"] for b in self._cfg()["backends"]], ["A", "B", "D"])
+        self.assertIn("連不上", out)
+
+    def test_add_dup_and_bad_shape_reask_zero_writes(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        snap = self._bytes()
+        self._script("a", "A %s" % self.live_url)      # 名稱重複
+        out = self._run()                              # EOF 收尾=放棄
+        self.assertIn("重複", out)
+        self.assertEqual([b["id"] for b in self._cfg()["backends"]], ["A", "B"])
+        self._script("a", "http://[::1")               # urlsplit 本體 raise 的形
+        out = self._run()
+        self.assertIn("格式不符", out)                 # 家族級收口,不許裸 traceback
+        self.assertEqual(self._bytes(), snap)
+
+    def test_add_eof_at_first_name_is_graceful(self):
+        # F5-1(驗證面 P2):進 add 圈後「第一次 NAME 輸入」即 EOF/Ctrl+C 時 `got`
+        # 從未綁定,`if not got:` 曾拋 UnboundLocalError -- 上方 reask 鎖先餵了一行
+        # 校驗失敗(解構已綁 got=None)恰好繞過死形(probe-shape≠family 再下一代)。
+        # 家風:EOF=放棄必須優雅且具名;譯器內部字詞禁入操作者眼。
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        snap = self._bytes()
+        self._script("a")                              # add 圈第一次 input 即 EOF
+        out = self._run()                              # 崩潰形:未修前這裡直接 ERROR
+        self.assertIn("(輸入中斷 -- 未新增。)", out)
+        for _leak in ("UnboundLocalError", "cannot access local", "Traceback"):
+            self.assertNotIn(_leak, out, "內部字詞洩給操作者")
+        self.assertEqual(self._bytes(), snap)
+        self.assertEqual([b["id"] for b in self._cfg()["backends"]], ["A", "B"])
+
+    def test_midflight_change_refuses_write(self):
+        # F5-2(驗證面 P3 補牙):出貨文字宣稱過的「mid-flight change refusal」現在
+        # 真的有鎖。開門(raw_at_open 已 capture)後、寫入前的窗口內他人動檔 = 本門
+        # 視角過期:拒寫 + 偷改者位元組原樣保留(不覆蓋別人的手)。副作用掛在
+        # NAME 行的消費時刻(= 探活之前、open 之後的窗口內)。
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        others = json.dumps({"backends": [{"id": "OTHER", "url": "http://127.0.0.1:9"}]},
+                            ensure_ascii=False).encode()
+
+        def _tamper_then_answer():
+            with open(self.cfgj, "wb") as fh:
+                fh.write(others)
+            return "C %s" % self.live_url
+
+        self._script("a", _tamper_then_answer)
+        out = self._run()
+        self.assertIn("已被其他途徑改動", out)
+        self.assertIn("拒寫", out)
+        self.assertEqual(self._bytes(), others, "覆蓋了別人的手 -- changed-detection 破了")
+        self.assertFalse([p for p in os.listdir(self.rdir) if p.endswith(".tmp")])
+
+    def test_delete_named_only_and_last_refused(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        before = {b["id"]: b for b in self._cfg()["backends"]}
+        self._script("d", "B", "q")
+        self._run()
+        cfg = self._cfg()
+        self.assertEqual([b["id"] for b in cfg["backends"]], ["A"])
+        self.assertEqual(cfg["backends"][0], before["A"])
+        snap = self._bytes()
+        self._script("d", "A", "q")
+        out = self._run()
+        self.assertIn("至少要留一個", out)
+        self.assertEqual(self._bytes(), snap)
+        snap2 = self._bytes()
+        self._script("d", "ZZZ", "q")
+        out = self._run()
+        self.assertIn("查無", out)
+        self.assertEqual(self._bytes(), snap2)
+
+    def test_corrupt_file_refused_never_repaired(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        junk = b'{"backends": [oops'
+        with open(self.cfgj, "wb") as fh:
+            fh.write(junk)
+        self._script("q")
+        out = self._run()
+        self.assertIn("解析不了", out)
+        self.assertIn("絕不修復", out)
+        self.assertEqual(self._bytes(), junk)
+
+    def test_missing_cfg_points_to_wizard(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        os.remove(self.cfgj)
+        self._script("q")
+        out = self._run()
+        self.assertIn("精靈", out)
+        self.assertFalse(os.path.exists(self.cfgj))
+
+    def test_key_door_handoff_argv_exact(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        cap = {}
+
+        class _P:
+            def __init__(self, cmd, **kw):
+                cap["cmd"] = list(cmd)
+                self.pid = 424242
+
+            def wait(self):
+                return 0
+        self._script("k", "B", "q")
+        real_sub = launch.subprocess
+        launch.subprocess = type("M", (), {"Popen": _P})
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                launch.run_endpoint_admin()
+        finally:
+            launch.subprocess = real_sub
+            builtins.input = self._undo_input
+        self.assertEqual(cap["cmd"][-4:], ["--config", self.cfgj, "--set-key", "B"],
+                         "金鑰門 argv 不準(argv=%r)" % (cap.get("cmd"),))
+        with open(self.keysj, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "SENTINEL-KEYS-NOT-TOUCHED")   # 門在子程序裡,本殼零經手
+
+    def test_admin_never_touches_running_router(self):
+        self._env_set("STRATA_ROUTER_DIR", self.rdir)
+        real_s, real_k = launch.do_start, launch.do_stop
+
+        def _boom(*a, **k):
+            raise AssertionError("[A] 門絕不自行起停 router -- 重載是用家的 [K]/[S]")
+        launch.do_start = _boom
+        launch.do_stop = _boom
+        try:
+            self._script("a", "E %s" % self.live_url, "n", "q")
+            self._run()
+        finally:
+            launch.do_start, launch.do_stop = real_s, real_k
+
+
+class TestMacPortability(unittest.TestCase):    # DV-R28/F1:Mac 死點全數在盤上鎖住(本機可跑)
+    """Windows 能證的 Mac 兼容性 = 三件事:(1) launch.py 頂層不再碰 msvcrt;
+    (2) 把 msvcrt 整個擋掉後 `import launch` 仍然成功(真死亡點演練 -- Mac 上
+    import 失敗就是第一條命令就死);(3) 每個 kernel oracle 都有具名 posix 孿生、
+    start.command 入口與 CI legs 的形都在。真正的 posix 行為證據在
+    TestPosixOracles(macOS CI leg 執行)。"""
+
+    HERE_M = os.path.dirname(os.path.abspath(__file__))
+    ROOT_M = os.path.normpath(os.path.join(HERE_M, os.pardir))
+
+    def _top_level_imports(self):
+        tree = ast.parse(self._src("launch.py"), "launch.py")
+        names = set()
+        for node in tree.body:                    # 只收模組頂層;if 守後的 import 不算
+            if isinstance(node, ast.Import):
+                names.update(a.name.split(".")[0] for a in node.names)
+        return names
+
+    @staticmethod
+    def _src(name):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name),
+                  encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_no_top_level_msvcrt_import(self):
+        names = self._top_level_imports()
+        self.assertNotIn("msvcrt", names,
+                         "頂層 import msvcrt = Mac 上的第一死亡點(F1)")
+        self.assertIn("msvcrt", self._src("launch.py"))   # 是加閘,不是刪功能
+
+    def test_launch_imports_without_msvcrt(self):   # 真死亡點:模擬 Mac 再 import
+        # 誠實口徑(HARNESS DEFECT #11,三代牙):只擋 msvcrt 不夠 -- Windows 的
+        # stdlib subprocess.py 自己就 import msvcrt;改釘 os.name='posix' 後 shutil
+        # 又 `import posix`、ctypes 又 `from _ctypes import dlopen`(本機全無)。
+        # 定案順序:先把 launch 的全部模組級依賴(含 rmon 本身)在真 os.name 下
+        # 快取完,再釘 os.name,再攔 msvcrt,最後 import launch -- 此時 launch 的
+        # import 腿全部快取命中,唯一可能的新 import 就是 `if ON_NT:` 閘後的
+        # msvcrt;有人把 import 退回頂層,攔截器當場抓死。日後 launch 新增
+        # posix-conditional 依賴會紅在本鎖上 -- 死亡點網要報的就是它,照單擴充
+        # 預熱清單即可。
+        mon = os.path.dirname(os.path.abspath(__file__))
+        harness = os.path.join(_TMP, "f1_no_msvcrt_harness.py")
+        with open(harness, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys, importlib.abc, os\n"
+                "import ctypes, ctypes.wintypes, collections, copy, glob, hashlib, json\n"
+                "import re, signal, socket, subprocess, time, tempfile, shutil\n"
+                "import urllib.error, urllib.parse, urllib.request\n"
+                "sys.path.insert(0, %r)\n" % mon +
+                "import rmon\n"
+                "os.name = 'posix'\n"
+                "class Block(importlib.abc.MetaPathFinder):\n"
+                "    def find_spec(self, name, path, target=None):\n"
+                "        if name == 'msvcrt':\n"
+                "            raise ImportError('msvcrt blocked (posix simulation)')\n"
+                "        return None\n"
+                "sys.meta_path.insert(0, Block())\n"
+                "sys.modules.pop('msvcrt', None)\n"
+                "import launch\n"
+                "print('IMPORT_OK', launch.ON_NT is False and hasattr(launch, 'pid_alive'))\n")
+        r = subprocess.run([sys.executable, "-I", "-X", "utf8", harness],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-400:])
+        self.assertIn("IMPORT_OK True", r.stdout)
+
+    def test_posix_oracle_layer_present(self):    # 每個 kernel oracle 都要有具名孿生
+        src = self._src("launch.py")
+        for twin in ("def _pid_alive_posix", "def _get_created_posix",
+                     "def _image_name_posix", "def _port_owner_posix",
+                     "def _lock_acquire_posix", "def _lock_release_posix",
+                     "def _py_procs_posix", "def _taskkill_posix",
+                     "def _popen_detach_kwargs", "def _etime_to_secs"):
+            self.assertIn(twin, src, "posix 孿生缺席:%s" % twin)
+        self.assertIn("if not ON_NT:", src)        # 調度閘存在(nt 路徑原位不動)
+        self.assertGreaterEqual(src.count("if not ON_NT:"), 8)
+        self.assertIn("start_new_session", src)    # posix 的 DETACHED 等價物
+        self.assertIn("import fcntl", src)         # 值守鎖的 posix 孿生用它
+        for call in re.findall(r"fcntl\.flock\([^)]*\)", src):
+            # 值守鎖鐵律延伸到 posix:取鎖只准非阻塞(阻塞鎖凍面板的拍,同 nt 拒采
+            # LK_LOCK);LOCK_UN 是解鎖腿,不在鐵律範圍(HARNESS DEFECT #11 的牙)
+            if "LOCK_EX" in call:
+                self.assertIn("LOCK_NB", call, call)
+        self.assertIn('getattr(os, "O_BINARY"', src)   # O_BINARY 是 nt 獨有欄位
+
+    def test_etime_to_secs_pure(self):             # 純解析,雙平台都能燒
+        twin = getattr(launch, "_etime_to_secs", None)
+        self.assertIsNotNone(twin, "_etime_to_secs 缺席(F1)")
+        self.assertEqual(twin("01:02"), 62)
+        self.assertEqual(twin("10:00"), 600)
+        self.assertEqual(twin("1-02:03:04"), 93784)
+        self.assertEqual(twin("01:00:00"), 3600)
+        self.assertEqual(twin("  23:45  "), 1425)
+        for bad in ("", "abc", "1-2-3", "1:2:3:4", "0a:20"):
+            self.assertIsNone(twin(bad), "壞形 %r 必須 None,不猜" % bad)
+
+    def test_detach_kwargs_per_platform(self):
+        fn = getattr(launch, "_popen_detach_kwargs", None)
+        self.assertIsNotNone(fn, "_popen_detach_kwargs 缺席(F1)")
+        self.assertEqual(fn().get("creationflags"),
+                         launch.DETACHED_PROCESS | launch.CREATE_NEW_PROCESS_GROUP)
+        old = launch.ON_NT
+        try:
+            launch.ON_NT = False
+            self.assertEqual(fn(), {"start_new_session": True})
+        finally:
+            launch.ON_NT = old
+
+    def test_start_command_shape(self):            # POSIX 入口:shebang、純 ASCII、零 CR
+        path = os.path.join(self.ROOT_M, "start.command")
+        self.assertTrue(os.path.exists(path), "start.command 缺席(F1 的 Mac 入口)")
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        self.assertTrue(raw.startswith(b"#!/bin/sh\n"), "shebang 必須是 #!/bin/sh + LF")
+        self.assertNotIn(b"\r", raw, "CR 進 shebang = 內核 exec 死(同 .bat 律的反向)")
+        try:
+            raw.decode("ascii", "strict")          # shebang 檔的純 ASCII 律
+        except UnicodeDecodeError:
+            self.fail("start.command 必須純 ASCII(同 !-start.bat 律的反向)")
+        self.assertIn(b"launch.py", raw)
+        self.assertIn(b" go", raw)
+        with open(os.path.join(self.ROOT_M, ".gitattributes"), encoding="utf-8") as fh:
+            self.assertIn("*.command text eol=lf", fh.read())
+
+    def test_macos_ci_legs_present(self):          # 行為證據的承載面(F1 closing)
+        with open(os.path.join(self.ROOT_M, ".github", "workflows", "tests.yml"),
+                  encoding="utf-8") as fh:
+            y = fh.read()
+        self.assertIn("router-smoke-macos", y)
+        self.assertIn("monitor-tests-macos", y)
+        self.assertGreaterEqual(y.count("macos-latest"), 2)
+
+
+@unittest.skipIf(os.name == "nt", "posix oracles:真實行為在 macOS/Linux leg 燒")
+class TestPosixOracles(unittest.TestCase):         # DV-R28/F1:posix 孿生的真行為(macOS CI 執行)
+    def test_pid_alive_facts(self):
+        self.assertTrue(launch._pid_alive_posix(os.getpid()))
+        self.assertFalse(launch._pid_alive_posix(99999999))
+        self.assertFalse(launch._pid_alive_posix(None))
+        self.assertFalse(launch._pid_alive_posix(0))
+
+    def test_lock_twins_mutex(self):
+        path = os.path.join(tempfile.mkdtemp(prefix="f1-lock-"), "watch.lock")
+        fd1 = launch._lock_acquire_posix(path)
+        self.assertIsNotNone(fd1)
+        self.assertIsNone(launch._lock_acquire_posix(path))    # 第二把 = 待機
+        self.assertEqual(launch.lock_owner_pid(path), os.getpid())
+        launch._lock_release_posix(fd1)
+        fd2 = launch._lock_acquire_posix(path)                 # 釋放後可接手
+        self.assertIsNotNone(fd2)
+        launch._lock_release_posix(fd2)
+
+    def test_port_owner_posix_kernel_fact(self):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        try:
+            self.assertEqual(launch._port_owner_posix(srv.getsockname()[1]), os.getpid())
+        finally:
+            srv.close()
+
+    def test_created_and_matches_on_real_child(self):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            self.assertTrue(launch._pid_alive_posix(p.pid))
+            created = launch._get_created_posix(p.pid)
+            self.assertIsInstance(created, int)
+            img = launch._image_name_posix(p.pid)
+            self.assertTrue((img or "").lower().find("python") >= 0, repr(img))
+            self.assertTrue(launch._pid_matches_posix({"pid": p.pid, "created": created}))
+            self.assertFalse(launch._pid_matches_posix(
+                {"pid": p.pid, "created": created - 1000}))   # 時間不符 = 拒殺
+        finally:
+            p.kill()
+            p.wait(timeout=10)
+
+    def test_taskkill_posix_sigkill(self):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.assertTrue(launch._taskkill_posix(p.pid, force=True))
+        p.wait(timeout=10)
+        self.assertFalse(launch._pid_alive_posix(p.pid))
+        self.assertFalse(launch._taskkill_posix(99999999, force=True))  # 查無 -> False
+
+    def test_py_procs_posix_sees_child(self):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            time.sleep(0.5)
+            rows = launch._py_procs_posix()
+            self.assertIn(p.pid, [r.get("ProcessId") for r in rows])
+            for r in rows:
+                self.assertIsInstance(r.get("ParentProcessId"), int)
+                self.assertIsInstance(r.get("CommandLine"), str)
+        finally:
+            p.kill()
+            p.wait(timeout=10)
 
 
 class TestLedger(unittest.TestCase):
@@ -532,7 +1544,7 @@ class TestReplay(unittest.TestCase):
             rmon.do_replay(base_cfg(), p, color=False)
         out = buf.getvalue()
         self.assertIn("回放 3 拍", out)
-        self.assertIn("估算:字節/4", out)
+        self.assertNotIn("估算:字節/4", out)             # F4:回放面同守主畫面禁令
 
     def test_garbage_only_exits(self):
         p = self._write("bad.json", "not json at all\nnor this\n")
@@ -567,6 +1579,119 @@ class TestDiagnoseScrub(unittest.TestCase):
         out = self._diag(full=True)
         self.assertIn("203.0.113.71", out)
         self.assertIn('"target"', out)
+
+
+class TestFreshnessLaw(unittest.TestCase):
+    # DV-R29/F6 收割(L1b P2-1 + P2-2 改判 P1):秒級槽是 NOW 宣稱,就得騎上本倉已有的
+    # 新舊閘(借用估計/禮讓盲窗同一把尺 max(3*si,5s)):過舊樣本與 state=down 的盒
+    # 永不宣稱「現在」,只能以具名殘值句存在;diagnose 非 --full 產物的 events_log
+    # 與盒行同號,真實盒名禁入貼群求援 artefact。
+    def test_stale_sample_never_claims_now(self):
+        b = mk_box(bid="local", v14=False, reported_age_s=12.2,
+                   reported={"serving": 1.0, "queued": 0.0,
+                             "tok_s_now": 66.6, "decode_tok_s": 40.0})
+        # R30 法律變更具名(主人令):DV-R29 二級 NOW 升三級 -- 秒級值在持有窗
+        # HOLD=max(6si,15s) 內帶齡續顯(「取樣 Xs前」),数字不閃、齡具名;
+        # DV-R29 禁的是**上一單平均冒充現在**,與**本樣秒級值帶齡續陳**不同物。
+        # 越 HOLD 才落過去式殘值句(見 test_hold_decays_past_window 與 1647 案)。
+        m = rmon.build(mk_stats(boxes=[b]), None, 1000.0)
+        self.assertEqual(m["busy_n"], 1)                 # 12.2s <= HOLD(15s):持有層在忙
+        self.assertEqual(m["head_tok_s"], 66.6)          # 帶齡入和
+        self.assertFalse(m["idle_known"])
+        out = render_text(m)
+        self.assertIn("取樣 12.2s前", out)                # 齡必須上屏
+        self.assertNotIn("盒實測·秒級)", out)              # 新鮮標籤不得掛在持有樣本上
+        self.assertNotIn("問不到(忙閒未知)", out)
+        self.assertNotIn("最近實測均值", out)              # 有持有秒級值時均值不露面
+
+    def test_down_box_never_claims_generating(self):
+        # 路由器當前判定 down、最後一樣本卻仍 busy:state 壓過「窗內但凍結」的 reported
+        # (L1b 實驗室兩條俱實測過:age 越窗 與 state=down)
+        b = mk_box(bid="local", state="down", v14=False,
+                   reported={"serving": 1.0, "queued": 0.0,
+                             "tok_s_now": 66.6, "decode_tok_s": 40.0})
+        m = rmon.build(mk_stats(boxes=[b]), None, 1000.0)
+        self.assertEqual(m["busy_n"], 0)
+        self.assertIsNone(m["head_tok_s"])
+        out = render_text(m)
+        self.assertNotIn("66.6", out)
+        self.assertIn("最近實測均值 40 tok/s(盒實測,忙閒未知)", out)
+
+    def test_negative_age_is_never_now(self):
+        # L2/P4:負 age=時鐘僞像;新舊閘 fail-closed,窗內區間=[0, max(3si,5)] --
+        # 負值與過窗同罪(:326 區负 uptime 置 None 的負值族,同檔同族同方向)
+        b = mk_box(bid="local", v14=False, reported_age_s=-12.2,
+                   reported={"serving": 1.0, "queued": 0.0,
+                             "tok_s_now": 66.6, "decode_tok_s": 40.0})
+        m = rmon.build(mk_stats(boxes=[b]), None, 1000.0)
+        self.assertEqual(m["busy_n"], 0)
+        self.assertIsNone(m["head_tok_s"])
+        out = render_text(m)
+        self.assertNotIn("66.6", out)
+        self.assertIn("最近實測均值 40 tok/s(盒實測,忙閒未知)", out)
+
+    def test_streak_one_estimate_obeys_the_freshness_gate(self):
+        # L2/A6:借用估計的兩腿共用一把尺 -- >=2 腿已食 rep_fresh,==1 單拍腿
+        # 不得過窗仍印估計(宣稱「現在盒上有流量」是 NOW 句)
+        b1 = mk_box(bid="local", v14=False, reported_age_s=900.0, ext_streak=1)
+        m1 = rmon.build(mk_stats(boxes=[b1]), None, 1000.0)
+        self.assertIsNone(m1["boxes"][0]["borrow"])            # 過窗=盲
+        b2 = mk_box(bid="local", v14=False, reported_age_s=1.0, ext_streak=1)
+        m2 = rmon.build(mk_stats(boxes=[b2]), None, 1000.0)
+        self.assertEqual(m2["boxes"][0]["borrow"], "未確認(單拍證據)")  # 窗內原腿不動
+
+    def test_fresh_down_box_is_not_idle_known(self):
+        # OBS-L2 升採:_busy 已排除 state=down,_idle_known 同一對稱 --
+        # 「空閒」與「DOWN」互斥,死機艦隊不得被頭列稱空閒
+        b = mk_box(bid="local", state="down", v14=False)
+        m = rmon.build(mk_stats(boxes=[b]), None, 1000.0)
+        self.assertFalse(m["idle_known"])
+
+    def test_nonfinite_never_passes_the_reader(self):
+        # L2/P4:router 源頭已 finite 閘(:2324/:2383 區),但 rmon 讀者不押 sender 無辜 --
+        # _pick_float 對 nan/inf 一律 None(R4-B/F1 家風的讀者側)
+        self.assertIsNone(rmon._pick_float({"tok_s_now": float("inf")}, "tok_s_now"))
+        self.assertIsNone(rmon._pick_float({"decode_tok_s": float("nan")}, "decode_tok_s"))
+        self.assertEqual(rmon._pick_float({"live_bytes_s": 2.5}, "live_bytes_s"), 2.5)
+
+    def test_idle_claim_needs_every_box_fresh(self):
+        stale = mk_box(bid="b", reported_age_s=60.0)     # serving 0 但樣本過舊
+        m = rmon.build(mk_stats(boxes=[mk_box(bid="a"), stale]), None, 1000.0)
+        self.assertFalse(m["idle_known"])                # 一盒不可見即不得宣稱「空閒」
+        self.assertIn("問不到(忙閒未知)", render_text(m))
+        m2 = rmon.build(mk_stats(boxes=[mk_box(bid="a"), mk_box(bid="b")]), None, 1000.0)
+        self.assertTrue(m2["idle_known"])
+        self.assertIn("空閒", render_text(m2))
+
+    def test_events_log_travels_the_box_anonymizer(self):
+        # diagnose 預設(貼群)輸出:事件 id 走盒行同一 alias 圖;--full 保留真 id
+        snap2 = mk_stats(boxes=[mk_box(bid="SKALUA", state="down"),
+                                mk_box(bid="ZEPH", state="healthy")])
+        prev = {"ts": 999.0, "requests": 3, "started_at": 900,
+                "boxes": [{"id": "SKALUA", "state": "healthy", "requests": 3,
+                           "bytes_out": 4000},
+                          {"id": "ZEPH", "state": "healthy", "requests": 3,
+                           "bytes_out": 4000}]}
+        of, oc, ocls = rmon.fetch, rmon.cache_load, rmon.cache_save
+        try:
+            rmon.fetch = lambda cfg: snap2
+            rmon.cache_load = lambda cfg: prev
+            rmon.cache_save = lambda cfg, model: None
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rmon.do_diagnose(base_cfg(), full=False)
+            d = json.loads(buf.getvalue())
+            self.assertTrue(any(e.get("kind") == "down" for e in d["events_log"]))
+            ev_ids = [e.get("id") for e in d["events_log"]]
+            self.assertNotIn("SKALUA", ev_ids)           # 真實盒名禁入預設產物
+            self.assertIn("box-A", ev_ids)               # 與盒行同號(SKALUA=boxes[0])
+            self.assertNotIn("SKALUA", json.dumps(d))    # 全文零出現(含 events_log 之外)
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rmon.do_diagnose(base_cfg(), full=True)
+            self.assertIn("SKALUA", buf2.getvalue())     # --full 判讀腿真 id 留档
+        finally:
+            rmon.fetch, rmon.cache_load, rmon.cache_save = of, oc, ocls
 
 
 class TestNoWebSurface(unittest.TestCase):               # 使用者指示:一切在 terminal,不要網頁
@@ -918,8 +2043,10 @@ class TestRound2Locks(unittest.TestCase):                # 第二輪 2×2(資料
         self.assertNotIn("開", b["gate"])                  # 「閘開」+「借用量」同框的矛盾封死
 
     def test_accepting_unknown_fails_closed(self):
+        # DV-R30/§3 裁決:措辭改等待語,但 fail-closed 的「行為」不變 -- 閘不「開」。
         b = self._gate_of(accepting=None, reported_age_s=0.5, require_idle=True)
-        self.assertIn("問不到", b["gate"])
+        self.assertIn("待確認", b["gate"])
+        self.assertNotIn("開", b["gate"])
 
     def test_open_gate_tags_assumed_interval(self):        # D-P3-1:「開」也要帶假設標
         box = mk_box(require_idle=True, reported_age_s=2.0)
@@ -976,9 +2103,10 @@ class TestRound2Locks(unittest.TestCase):                # 第二輪 2×2(資料
         prev = {"ts": 998.0, "ver": "1.2.14", "requests": 10, "boxes": []}
         m = rmon.build(snap, prev, 1000.0)
         self.assertTrue(m["no_bytes_leg"])
-        self.assertIn("無此欄", render_text(m))
+        self.assertNotIn("估算", render_text(m))               # F4:估算族字樣主屏零(缺欄態也不破例)
+        self.assertIn("無此欄", render_text(m, verbose=True))   # -v 仍如實說缺腿(贏來的誠實不丟)
 
-    # ---- C-P3:空置盒的 decode 殘值要標「上一單」
+    # ---- C-P3(F6 re-anchor):decode 殘值標「上一單均值」;busy 無秒級時均值只准活在具名句
     def test_decode_residual_label(self):
         idle = mk_box(reported={"serving": 0.0, "queued": 0.0, "decode_tok_s": 45.2,
                                 "box_uptime_s": 1, "gpu_util_pct": 0}, v14=False)
@@ -986,8 +2114,15 @@ class TestRound2Locks(unittest.TestCase):                # 第二輪 2×2(資料
                                 "box_uptime_s": 1, "gpu_util_pct": 9}, v14=False)
         t1 = render_text(rmon.build(mk_stats(boxes=[idle]), None, 1000.0))
         t2 = render_text(rmon.build(mk_stats(boxes=[busy]), None, 1000.0))
-        self.assertIn("上一單 45.2 tok/s(盒實測,現空置)", t1)
-        self.assertIn("生成 40 tok/s(盒實測)", t2)
+        self.assertIn("上一單均值 45.2 tok/s(盒實測,現空置)", t1)
+        # F6(DV-R29 被揪出的缺陷本體):busy 盒只有每單均值時它不准裸顯成現行速率 --
+        # 「生成 40 tok/s(盒實測)」這句就是主人看見的謊;鎖先釘死舊句不再出現。
+        # R30 措辭遷移:同一指控換語不換牙 busy 標階段、均值具名、退場詞族零出現。
+        self.assertIn("生成中", t2)
+        self.assertIn("上一單均值 40 tok/s(盒實測)", t2)
+        self.assertNotIn("生成 40 tok/s(盒實測)", t2)
+        for banned in ("未報", "問不到", "不知道"):
+            self.assertNotIn(banned, t2)
 
     # ---- D-P2:_ver 帶前綴
     def test_ver_strips_prefix(self):
@@ -1071,6 +2206,9 @@ class TestConsoleFlow(unittest.TestCase):               # 使用者指示:同窗
         setp(launch, "do_start", fake_start)
         setp(launch.rmon, "do_live", fake_live)
         setp(launch, "_stdin_tty", lambda: True)   # 本類測「真終端」路徑;非 tty 另有專測
+        # F2 之後,「真終端+無 router.json」會先開精靈;本類scenario是既有環境
+        # 的啟動接線,把精靈閘明確關掉(精靈自己的接線鎖在 TestWizard)。
+        setp(launch, "_wizard_gate", lambda: False)
         return Box
 
     def tearDown(self):
@@ -1202,16 +2340,18 @@ class TestRound3Locks(unittest.TestCase):               # 第三輪 R3 紅隊(op
         b2 = mk_box()
         b2.pop("recent_ttfb_p95_s")
         t2 = render_text(rmon.build(mk_stats(boxes=[b2]), None, 1000.0))
-        self.assertIn("近期首字 avg 1.2s / p95 ?", t2)   # 缺的欄問號,不編數
-        self.assertNotIn("p95 None", t2)
+        self.assertIn("近期首字 avg 1.2s", t2)           # F4:主屏只 avg;p95 缺欄不許印 "p95 None"
+        self.assertNotIn("p95", t2)                      # 主屏 p95 已退 -v(存在表)
+        tv = render_text(rmon.build(mk_stats(boxes=[b2]), None, 1000.0), verbose=True)
+        self.assertNotIn("p95 None", tv)                 # -v 也照守:缺的欄不印,不編數
 
     def test_decode_serving_none_is_not_busy(self):     # R3-P3-3:None != 非0=在忙
         box = mk_box(reported={"decode_tok_s": 50.0}, v14=False)
         txt = render_text(rmon.build(mk_stats(boxes=[box]), None, 1000.0))
-        self.assertIn("最近實測 50 tok/s(盒實測,忙閒未知)", txt)
+        self.assertIn("最近實測均值 50 tok/s(盒實測,忙閒未知)", txt)   # F6:均值二字入句
         self.assertNotIn("生成 50", txt)
 
-    def test_run_rmon_flushes_before_child(self):      # R3-b NEW-P3:重導向時父橫幅不许落后
+    def test_run_rmon_flushes_before_child(self):      # R3-b NEW-P3:重導向時父橫幅不許落後
         with open(os.path.join(launch.rmon.my_dir(), "launch.py"), "r", encoding="utf-8") as fh:
             src = fh.read()
         seg = src[src.index("def _run_rmon"):src.index("def menu")]
@@ -1499,7 +2639,9 @@ class TestLiveFrameFlow(unittest.TestCase):
         rc, out, err = self._go((True, True), size=(120, 40))
         block = out.split("\x1b[H", 1)[1]
         lf, crlf = block.count("\n"), block.count("\r\n")
-        self.assertGreater(crlf, 5)                          # 反空洞:LF 必須存在
+        # F4:行數隨面板態增減(綠態帳目行隱形),鐵律是 LF 結構不是具體行數;
+        # 反空洞下限釘「多行框仍成立」,不釘死某個面板的行數快照。
+        self.assertGreater(crlf, 3)                          # 反空洞:LF 必須存在
         self.assertEqual(lf, crlf)                           # 每個 LF 都是 CRLF 的一部分
         self.assertEqual(crlf, out.count("\x1b[K"))          # LF 數 = 行數(行間 N-1 + 儀式 1)
 
@@ -1555,7 +2697,7 @@ class TestNoColorEnv(unittest.TestCase):
         self.assertFalse(rmon._term_ok(False))         # NO_COLOR 一票否決
         os.environ.pop("NO_COLOR")
         self.assertTrue(rmon._term_ok(False))          # 撤除即還原
-        self.assertFalse(rmon._term_ok(True))          # --ascii 永遠赢
+        self.assertFalse(rmon._term_ok(True))          # --ascii 永遠贏
 
 
 
@@ -2718,7 +3860,7 @@ class TestWatchdogL2A(unittest.TestCase):
     P2-1 埠主查詢異常=保守失敗(D''2「不寫+誠實失敗」);
     P2-2 重啟事件進 watchdog.log(尸檢媒體完整);
     P3-1 鎖元資料定寬(舊長 pid 不黏新短 pid);
-    P3-2 穩定歸零要求連續 alive(死拍歸零,README「連續」兑现);
+    P3-2 穩定歸零要求連續 alive(死拍歸零,README「連續」湊齊);
     P3-3 失敗保 streak(D''7 白文;成功才清);
     P3-4 停用 footer 快照 + 例外 diag 落檔 + [K] 停機意圖寫敗警告。"""
 
@@ -2971,7 +4113,7 @@ class TestWatchdogL2B(unittest.TestCase):
     M24  觸發點自判 loopback(雙閘並存的第二閘,不再只是宣稱);
     M44  冷卻剩餘採進位(誠實:剩 0.2s 不許說「冷卻0s」);
     M45  watchdog.log 只在狀態遷移落行(不逐拍刷 Noise);
-    M56  三因子第三因子:映像檔非 python* 照拒殺(活+建立時間全對也救不回来);
+    M56  三因子第三因子:映像檔非 python* 照拒殺(活+建立時間全對也救不回來);
     M58  make_watch 構造炸=棄權不重試、面板必須說話(F1);
     M63  宿主真 halt 檔接線(README「手動停機最大」的載體)。"""
 
@@ -3052,7 +4194,7 @@ class TestWatchdogL2B(unittest.TestCase):
     def test_trigger_point_loopback_second_gate(self):
         # C-P2-1「雙閘並存」:構造閘先擋遠端,刀1 的遠端案例實為 target 不符擋的。
         # 本測讓其餘閘全開(血統俱備、target 相符、進程已死、無 halt、未熔斷、
-        # 持鎖、冷卻過),唯一还能擋下觸發的只剩觸發點自判 loopback。
+        # 持鎖、冷卻過),唯一還能擋下觸發的只剩觸發點自判 loopback。
         fires = []
         t = [0.0]
         cfg = dict(self.CFG)
@@ -3111,7 +4253,7 @@ class TestWatchdogL2B(unittest.TestCase):
         # F1:值守可以缺席,面板必須說話。構造面炸(磁碟/權限級 OSError)->
         # None + stderr 一句,絕不上拋殺面板。注:_lock_acquire 自己吞 OSError
         # (拿不到鎖=待機窗,不是崩潰),所以「構造炸」只能從更外層注入 ——
-        # 用縫模擬 HostWatch 构造期拋異常,這正是 make_watch docstring 點名的場景。
+        # 用縫模擬 HostWatch 構造期拋異常,這正是 make_watch docstring 點名的場景。
         def boom(path):
             raise OSError(22, "disk gone (injected)")
         self.setp(launch, "_lock_acquire", boom)
@@ -3134,7 +4276,7 @@ class TestWatchdogL2B(unittest.TestCase):
 
 class TestWatchdogR2B(unittest.TestCase):
     """round-2 面B(WD-B2)採納項鎖測:每條對一個它證明的突變存活者。
-    N1/N2 冷卻表逐格行為鎖(0/10/30 + 熔斷;第 4 格行为不可達=常数鎖);
+    N1/N2 冷卻表逐格行為鎖(0/10/30 + 熔斷;第 4 格行為不可達=常數鎖);
     N3/N3b decode 必入硬重置(投票腿+穩定腿);
     N4/N5 宿主接線身分(spawn/read_rec/matches 指錯=值守永遠救不了/永遠收編);
     N6 already 清 streak;N7 睡眠閘邊界公式 3*interval+2;
@@ -3212,7 +4354,7 @@ class TestWatchdogR2B(unittest.TestCase):
 
     # ------------------------------------------------ N3 decode 硬重置
     def test_decode_hard_resets_streak(self):
-        # 先驗穩定腿(獨立小场景):decode 拍歸零重攢,不是凍結(N3b)
+        # 先驗穩定腿(獨立小場景):decode 拍歸零重攢,不是凍結(N3b)
         t, w = self._bare()
         w._stable = launch.WATCH_STABLE_RESET
         t[0] = 4.0
@@ -3440,6 +4582,308 @@ class TestWatchdogR2A(unittest.TestCase):
         self.assertIn("延補: 事件紀錄:不可用", log)
         self.assertNotIn("不可用", hw.on_tick(None))             # footer 隨即清乾淨
 
+
+
+class TestRateContinuityLaw(unittest.TestCase):
+    # DV-R30(主人令:「除非真的 strata 有問題才會標不知道……量化圖應該要常駐」):
+    # 正常路徑(router 可達、盒未判 down、inflight/serving 在讀)的速率槽永不出現
+    # 退場詞族;秒級值以「持有層(具齡)」跨越盒端缺樣拍;趨勢 ring 每拍入列、
+    # 常駐成行;prefill 以 router 新欄 cur_req_age_s 說「本輪已跑 Xs」。
+    def _m(self, boxes, prev=None, t=1000.0):
+        return rmon.build(mk_stats(boxes=boxes), prev, t)
+
+    def test_hold_layer_carries_instant_with_spoken_age(self):
+        # 盒端 live.tok_s 爆發式供樣(現場實測 decode 缺樣 21/136):缺樣拍由持有層
+        # 續顯**同源的秒級值並報齡**,數字不閃。
+        b1 = mk_box(bid="local", v14=False, inflight=1,
+                    reported={"serving": 1.0, "queued": 0.0, "tok_s_now": 40.0})
+        m1 = self._m([b1], None, 1000.0)
+        self.assertEqual(m1["head_tok_s"], 40.0)
+        b2 = mk_box(bid="local", v14=False, inflight=1,
+                    reported={"serving": 1.0, "queued": 0.0})
+        m2 = self._m([b2], m1, 1003.0)
+        self.assertEqual(m2["busy_n"], 1)
+        self.assertEqual(m2["head_tok_s"], 40.0)             # 持有值續入和
+        out = render_text(m2)
+        # 齡=now-樣本蓋戳(1000-1.0=999) -> 1003-999=4.0s;持有層報的是實齡不是拍距
+        self.assertIn("生成 40 tok/s(盒實測,取樣 4.0s前)", out)
+        self.assertNotIn("盒實測·秒級)", out)                  # 持有拍不掛新鮮標籤
+        m3 = self._m([b2], m2, 1016.0)                       # 999→1016=17s > HOLD(15s)
+        self.assertIsNone(m3["head_tok_s"])                  # 越窗:落階段語,不續顯
+
+    def test_prefill_progress_age(self):
+        # router 新欄 cur_req_age_s(inflight 0→非零沿蓋戳):首樣本前也有真資訊。
+        b = mk_box(bid="local", v14=False, inflight=1,
+                   reported={"serving": 1.0, "queued": 0.0, "decode_tok_s": 30.0})
+        b["cur_req_age_s"] = 2.3
+        out = render_text(self._m([b]))
+        self.assertIn("本輪已跑 2.3s", out)
+        self.assertIn("上一單均值 30 tok/s(盒實測)", out)
+        for banned in ("未報", "問不到", "不知道"):
+            self.assertNotIn(banned, out)
+
+    def test_master_gate_normal_path_has_no_exit_words(self):
+        # 主人律的總閘(行為級):五個正常相位逐一渲染,退場詞族零出現。
+        fresh = mk_box(bid="a", v14=False, inflight=1,
+                       reported={"serving": 1.0, "queued": 0.0, "tok_s_now": 55.0})
+        bytesb = mk_box(bid="b", v14=False, inflight=1,
+                        reported={"serving": 1.0, "queued": 0.0})
+        bytesb["live_bytes_s"] = 3000.0
+        avgb = mk_box(bid="c", v14=False, inflight=1,
+                      reported={"serving": 1.0, "queued": 0.0, "decode_tok_s": 30.0})
+        ageb = mk_box(bid="d", v14=False, inflight=1,
+                      reported={"serving": 1.0, "queued": 0.0})
+        ageb["cur_req_age_s"] = 1.5
+        for boxes in ([fresh], [fresh, avgb], [bytesb], [avgb], [ageb]):
+            out = render_text(self._m(boxes))
+            for banned in ("問不到", "不知道", "未報"):
+                self.assertNotIn(banned, out, str([x["id"] for x in boxes]))
+
+    def test_trend_ring_appends_every_tick(self):
+        # 空置入列=0(真實佔空比;F4「空置不入列」经主人令廢止,法律變更具名)、
+        # busy 且持有有效=續畫值(與頭列一致)、持有失效=None 畫「·」。
+        idle = mk_box(bid="local", v14=False)
+        m1 = self._m([idle], None, 1000.0)
+        self.assertEqual(m1["hist"], [0])
+        busy = mk_box(bid="local", v14=False, inflight=1,
+                      reported={"serving": 1.0, "queued": 0.0, "tok_s_now": 50.0})
+        m2 = self._m([busy], m1, 1001.0)
+        self.assertEqual(m2["hist"], [0, 50.0])
+        blind = mk_box(bid="local", v14=False, inflight=1,
+                       reported={"serving": 1.0, "queued": 0.0})
+        m3 = self._m([blind], m2, 1002.0)               # 持有有效(齡 2s):圖與頭列同步
+        self.assertEqual(m3["hist"], [0, 50.0, 50.0])
+        m4 = self._m([blind], m3, 1020.0)               # 齡 20s > HOLD:盲拍畫「·」
+        self.assertEqual(m4["hist"][-1], None)
+
+    def test_trend_line_is_resident(self):
+        # 「一下有一下沒有」的根:趨勢嵌在 busy∧有秒級的 headline 分支裡。
+        # 新律:常駐獨立行,任何相位(空閒/生成/持有/盲)都存在。
+        idle = mk_box(bid="local", v14=False)
+        busy = mk_box(bid="local", v14=False, inflight=1,
+                      reported={"serving": 1.0, "queued": 0.0, "tok_s_now": 50.0})
+        blind = mk_box(bid="local", v14=False, inflight=1,
+                       reported={"serving": 1.0, "queued": 0.0})
+        m1 = self._m([idle])
+        m2 = self._m([busy])
+        m3 = self._m([blind])
+        for m in (m1, m2, m3):
+            self.assertIn("算力趨勢:", render_text(m))
+
+    def test_negative_cur_req_age_is_never_believed(self):
+        b = mk_box(bid="local", v14=False, inflight=1,
+                   reported={"serving": 1.0, "queued": 0.0})
+        b["cur_req_age_s"] = -0.001                      # 時鐘僞像(R1-A/F14 家風)
+        m = self._m([b])
+        self.assertIsNone(m["boxes"][0]["cur_req_age_s"])
+        self.assertNotIn("本輪已跑", render_text(m))
+
+    def test_all_blind_stale_fleet_still_speaks_fault(self):
+        # 反向鎖(防退場詞族被一刀切)狀態端真的問不到(60s> HOLD)時,
+        # 故障語必須還在主人准的「真出問題」語態裡。
+        stale = mk_box(bid="b", v14=False, reported_age_s=60.0,
+                       reported={"serving": 1.0, "queued": 0.0,
+                               "tok_s_now": 20.0, "decode_tok_s": 25.0})
+        m = self._m([stale])
+        self.assertEqual(m["busy_n"], 0)                 # 越 HOLD:不再宣稱生成中
+        self.assertIn("最近實測均值", render_text(m))      # 過去式殘值句在位
+
+    def test_hold_layer_survives_cache_round_trip(self):
+        # L1b-P1:live 每拍的 prev 經 cache_save->cache_load,不是記憶體全物 --
+        # 五欄清單曾漏掉承載欄,令持有鏈在所有出貨管線不可達。本鎖走真門。
+        tmp = tempfile.mkdtemp(prefix="rmon-r30-cache-")
+        old_env = os.environ.get("RMON_STATE_DIR")
+        os.environ["RMON_STATE_DIR"] = tmp          # D1 家風:env 就地釘,不借環境運氣
+        try:
+            cfg = base_cfg()
+            m1 = self._m([mk_box(bid="local", v14=False, inflight=1,
+                                 reported={"serving": 1.0, "queued": 0.0,
+                                           "tok_s_now": 40.0})], None, 1000.0)
+            rmon.cache_save(cfg, m1)
+            loaded = rmon.cache_load(cfg)
+            self.assertIsNotNone(loaded)
+            m2 = self._m([mk_box(bid="local", v14=False, inflight=1,
+                                 reported={"serving": 1.0, "queued": 0.0})],
+                         loaded, 1003.0)
+            self.assertEqual(m2["head_tok_s"], 40.0)
+            self.assertIn("取樣 4.0s前", render_text(m2))
+        finally:
+            if old_env is None:
+                os.environ.pop("RMON_STATE_DIR", None)
+            else:
+                os.environ["RMON_STATE_DIR"] = old_env
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_hold_layer_survives_replay_tick_prev(self):
+        # 第二扇門=_tick_prev(replay);兩扇共用 _persist_boxes 列舉後,同一鎖形
+        # 釘住第二扇 -- P1 的病根(同欄逐扇各寫一遍)不得復發。
+        m1 = self._m([mk_box(bid="local", v14=False, inflight=1,
+                             reported={"serving": 1.0, "queued": 0.0,
+                                       "tok_s_now": 40.0})], None, 1000.0)
+        m2 = self._m([mk_box(bid="local", v14=False, inflight=1,
+                             reported={"serving": 1.0, "queued": 0.0})],
+                     rmon._tick_prev(m1, 1002.0), 1003.0)
+        self.assertEqual(m2["head_tok_s"], 40.0)
+        self.assertIn("取樣 4.0s前", render_text(m2))
+
+    def test_headline_forward_sums_busy_boxes_only(self):
+        # 「生成中 轉發」只對生成中說話:idle 盒的 fresh 0.0 不得把頭列推到
+        # 「轉發 0 B/s」(數不謊,語氣謊);busy 全盲=None -> 裸「生成中」。
+        busy_blind = mk_box(bid="b", v14=False, inflight=1,
+                            reported={"serving": 1.0, "queued": 0.0})
+        idle_bytes = mk_box(bid="i", v14=False)
+        idle_bytes["live_bytes_s"] = 0.0
+        m = self._m([busy_blind, idle_bytes])
+        self.assertIsNone(m["live_bytes_busy_s"])
+        out = render_text(m)
+        self.assertIn("生成中", out)
+        self.assertNotIn("轉發", out)
+        busy_b = mk_box(bid="b", v14=False, inflight=1,
+                        reported={"serving": 1.0, "queued": 0.0})
+        busy_b["live_bytes_s"] = 3000.0
+        idle2 = mk_box(bid="i", v14=False)
+        idle2["live_bytes_s"] = 3000.0
+        m2 = self._m([busy_b, idle2])
+        self.assertEqual(m2["live_bytes_busy_s"], 3000.0)   # idle 的 3000 不入和
+        self.assertIn("生成中 轉發 2.9 KB/s", render_text(m2))
+
+    def test_one_point_ring_never_self_scales(self):
+        # 環內正值不足兩拍=沒有可比的尺:畫中性「·」,不自我縮放。
+        # CHANGELOG 原文 "a one-point ring shows a neutral dot" 由此兌現(L1b-P2)。
+        busy = mk_box(bid="local", v14=False, inflight=1,
+                      reported={"serving": 1.0, "queued": 0.0, "tok_s_now": 50.0})
+        m = self._m([busy], None, 1000.0)
+        self.assertEqual(m["hist"], [50.0])
+        out = render_text(m)
+        self.assertIn("算力趨勢: ·", out)
+        self.assertNotIn("█", out)
+        m2 = self._m([busy], m, 1001.0)
+        self.assertEqual(m2["hist"], [50.0, 50.0])
+        self.assertIn("█", render_text(m2))                 # 兩拍起,刻度是真的
+
+    def test_tok_without_sample_age_never_stamps_zero(self):
+        # reported_age_s 缺欄/負 ∧ tok 在場:齡不可信 -> 不得釘 now 印「取樣 0.0s前」;
+        # 無齡的數不上屏,落階段/過去式語態(fail-closed;來源側負齡另有鎖)。
+        b = mk_box(bid="local", v14=False, inflight=1, reported_age_s=None,
+                   reported={"serving": 1.0, "queued": 0.0, "tok_s_now": 40.0})
+        m = self._m([b])
+        self.assertIsNone(m["boxes"][0]["tok_disp"])
+        out = render_text(m)
+        self.assertNotIn("取樣 0.0s前", out)
+        self.assertNotIn("盒實測·秒級)", out)
+
+    def test_unanswerable_gate_speaks_pending_not_askfail(self):
+        # 禮讓閘 §3 裁決兌現:真故障層,但說等待不說失敗 --「接單狀態待確認(重試中)」,
+        # 「問不到」詞族在此退場(此前此句零鎖,措辭可無聲漂回)。
+        b = mk_box(bid="local", require_idle=True, inflight=0,
+                   reported={"serving": 0.0, "queued": 0.0})
+        del_key = b.pop("accepting", None)                  # 欄位缺席=問不到
+        m = self._m([b])
+        g = m["boxes"][0]["gate"]
+        self.assertIn("接單狀態待確認(重試中)", g)
+        self.assertNotIn("問不到", g)
+
+    # ---- L2 紅隊收割(DV-R30 §10c):P2-1 載入側形態閘 / P3-1 乙案 / P4 / OBS-3 ----
+    def test_serving_missing_but_inflight_speaks_busy(self):
+        # L2-P3-1(乙案):router 自報 inflight>0 是正面證據,serving 缺欄不得据此
+        # 宣稱忙閒未知 -- 與頭列「N 個請求在飛」同屏的「問不到(忙閒未知)」是自相矛盾。
+        # R3-P3-3 不動:None 本身永不製造證據,inflight 也在場才算忙。
+        b = mk_box(bid="local", v14=False, inflight=1,
+                   reported={"queued": 0.0, "decode_tok_s": 30.0})   # 無 serving 欄
+        b["cur_req_age_s"] = 3.2
+        m = self._m([b])
+        self.assertEqual(m["busy_n"], 1)
+        out = render_text(m)
+        self.assertIn("本輪已跑 3.2s", out)
+        for banned in ("問不到", "不知道", "未報"):
+            self.assertNotIn(banned, out)
+
+    def test_serving_missing_without_inflight_still_honest_unknown(self):
+        # 乙案的狀態端(防一刀切):缺欄 ∧ 無在飛請求 = 真問不到,殘值過去式還在。
+        b = mk_box(bid="local", v14=False, inflight=0,
+                   reported={"queued": 0.0, "decode_tok_s": 30.0})
+        m = self._m([b])
+        self.assertEqual(m["busy_n"], 0)
+        self.assertIn("最近實測均值 30 tok/s(盒實測,忙閒未知)", render_text(m))
+
+    def test_poisoned_cache_tok_fields_are_no_prev(self):
+        # L2-P2-1:top-level 形態閘(R3-P2-1)修過同款病,逐盒承載欄是同族漏網 --
+        # 手改/舊形 tok_disp 直達算術(str+int 裸炸)、bool 變假數(「生成 1 tok/s」)。
+        # 同款教義:型別不對=整檔當無前拍,不拿裸 traceback 換使用者體驗。
+        tmp = tempfile.mkdtemp(prefix="rmon-r30-poison-")
+        old_env = os.environ.get("RMON_STATE_DIR")
+        os.environ["RMON_STATE_DIR"] = tmp
+        try:
+            cfg = base_cfg()
+            for label, doc in (
+                ("tok_disp str", {"ts": 1000.0, "hist": [],
+                                  "boxes": [{"id": "local", "requests": 3,
+                                             "tok_disp": "40", "tok_at": 1000.0}]}),
+                ("tok_disp bool", {"ts": 1000.0, "hist": [],
+                                   "boxes": [{"id": "local", "requests": 3,
+                                              "tok_disp": True, "tok_at": 1000.0}]}),
+                ("tok_at str", {"ts": 1000.0, "hist": [],
+                                "boxes": [{"id": "local", "requests": 3,
+                                           "tok_disp": 40.0, "tok_at": "1000.0"}]}),
+                ("migrations str", {"ts": 1000.0, "hist": [],
+                                    "boxes": [{"id": "local", "requests": 3,
+                                               "migrations_from": "2"}]}),
+            ):
+                with open(rmon._cache_file(cfg), "w", encoding="utf-8") as fh:
+                    json.dump(doc, fh)
+                self.assertIsNone(rmon.cache_load(cfg), label)
+            good = {"ts": 1000.0, "hist": [],
+                    "boxes": [{"id": "local", "requests": 3,
+                               "tok_disp": 40.0, "tok_at": 1000.0}]}
+            with open(rmon._cache_file(cfg), "w", encoding="utf-8") as fh:
+                json.dump(good, fh)
+            self.assertIsNotNone(rmon.cache_load(cfg))   # 閘不誤殺正常形態
+        finally:
+            if old_env is None:
+                os.environ.pop("RMON_STATE_DIR", None)
+            else:
+                os.environ["RMON_STATE_DIR"] = old_env
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_carry_guard_never_eats_poisoned_prev(self):
+        # 深度防御(讀側):prev 未必只從 cache_load 來(replay/未來路徑),
+        # 承載鏈對 _pv30 自持型別守衛 -- 毒值不得活到畫面。
+        for label, td in (("str", "40"), ("bool", True)):
+            pv = {"ts": 1000.0, "hist": [],
+                  "boxes": [{"id": "local", "tok_disp": td, "tok_at": 1000.0}]}
+            b = mk_box(bid="local", v14=False, inflight=1,
+                       reported={"serving": 1.0, "queued": 0.0})
+            m = self._m([b], pv, 1003.0)
+            self.assertIsNone(m["boxes"][0]["tok_disp"], label)
+            self.assertNotIn("取樣 3.0s前", render_text(m))
+
+    def test_retired_gate_word_never_returns_to_readme(self):
+        # L2-P4-1:禮讓閘表行列著退場變體而盤上說新句 -- 數字鎖抓不到詞彙漂移,
+        # 本鎖第一次把 README 釘進鎖面(HERE 已是 abspath 錨,chdir 無懼)。
+        with open(os.path.join(HERE, "README.md"), "r", encoding="utf-8") as fh:
+            gate_rows = [ln for ln in fh if ln.startswith("| `禮讓閘")]
+        self.assertEqual(len(gate_rows), 1)
+        self.assertIn("接單狀態待確認(重試中)", gate_rows[0])
+        self.assertNotIn("問不到", gate_rows[0])
+
+    def test_mk_prev_shape_equals_persist_boxes(self):
+        # L2-P4-3:fixture 與生產列舉同形是持有鏈鎖成立的前提(P1 病根=兩枚舉漂移),
+        # 鍵集合相等鎖把「悄悄多一欄/少一欄」在源頭掐死。
+        m = self._m([mk_box(bid="local", v14=False, inflight=1,
+                            reported={"serving": 1.0, "queued": 0.0,
+                                      "tok_s_now": 40.0})])
+        self.assertEqual(sorted(mk_prev(m)["boxes"][0].keys()),
+                         sorted(rmon._persist_boxes(m)[0].keys()))
+
+    def test_pending_gate_renders_yellow(self):
+        # L2-OBS-3:色調 tuple 以退場詞「問不到」為鍵 -- 新句無人認得落灰色,
+        # 眼睛失去「這需要盯」的黃。待確認必須與盲/關同黃。
+        b = mk_box(bid="local", require_idle=True, inflight=0,
+                   reported={"serving": 0.0, "queued": 0.0})
+        b.pop("accepting")                          # 欄位缺席=接單狀態未知
+        m = self._m([b])
+        joined = "\n".join(rmon.render(m, base_cfg(), color=True))
+        self.assertIn("1;33", joined.split("禮讓閘")[1][:20])
 
 class TestIOEncodingHygiene(unittest.TestCase):
     # 第一次真 CI 紅(2026-11-09, run 42724079052):tests_rmon 以 text-mode

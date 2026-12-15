@@ -2444,12 +2444,197 @@ def main():
                   _ex14 == {"serving": 2, "queued": None, "decode_tok_s": 38.4,
                             "box_uptime_s": 3601, "gpu_util_pct": 75}, str(_ex14))
             _ex14b = R.parse_status(json.dumps({"live": {"queued": 0, "running": 1, "tok_s": 31.7}}))
-            check("v1.2.14: the /metrics shape contributes its instant live.tok_s when present",
-                  _ex14b == {"serving": 1, "queued": 0, "decode_tok_s": 31.7}, str(_ex14b))
+            check("F6 re-anchor of the v1.2.14 /metrics lock: the box's instant rate lands in its OWN "
+                  "slot tok_s_now -- never in decode_tok_s (the setdefault contest that let one slot be "
+                  "fed by two time scales is half of F6's death: an average impersonating NOW; this lock "
+                  "pinned the impersonation before DV-R29)",
+                  _ex14b == {"serving": 1, "queued": 0, "tok_s_now": 31.7}, str(_ex14b))
             _ex14c = R.parse_status(json.dumps({"activity": {"in_flight": 1}}))
             check("v1.2.14: extras are PRESENCE-gated -- a box that publishes nothing changes "
                   "nothing (no fabricated zeros, old output shape)",
                   _ex14c == {"serving": 1, "queued": None}, str(_ex14c))
+            # ---- DV-R29/F6: two time scales, two slots. Owner ground truth 2026-12-12: the
+            # box publishes a per-second rate (its page's "Decode now"), a per-request
+            # average, and a since-boot average; the panel spoke the AVERAGE while busy.
+            # Half the death was here -- one slot fed by two scales; the other half is
+            # _poll's first-success-wins (locked below at the poll level). ----
+            _ex38a = R.parse_status(json.dumps({
+                "activity": {"in_flight": 2},
+                "last_timings": {"predicted_per_second": 30.0},
+                "live": {"queued": 0, "running": 1, "tok_s": 55.0}}))
+            check("F6/D1: one payload publishing BOTH scales lands them in TWO slots -- "
+                  "decode_tok_s=per-request average, tok_s_now=instant -- neither overwriting "
+                  "the other, and the serving verdict untouched",
+                  _ex38a.get("decode_tok_s") == 30.0 and _ex38a.get("tok_s_now") == 55.0
+                  and _ex38a.get("serving") == 2, str(_ex38a))
+            _ex38b = R.parse_status(json.dumps({
+                "live": {"queued": 0, "running": 1, "tok_s": 55.0},
+                "last_timings": {"predicted_per_second": 30.0},
+                "activity": {"in_flight": 2}}))
+            check("F6/D1: slot truth is key-ORDER invariant (a merge that depends on dict order "
+                  "is a merge the next serializer breaks)", _ex38b == _ex38a, str(_ex38b))
+            _st38 = {"calls": []}
+            def _get38(be, path):
+                _st38["calls"].append(path)
+                if path == "/v1/status":
+                    return 200, json.dumps({"activity": {"in_flight": 2},
+                                            "last_timings": {"predicted_per_second": 30.0}})
+                return 200, json.dumps({"live": {"queued": 0, "running": 1, "tok_s": 55.0}})
+            _be38 = R.Backend("mergebox", "http://127.0.0.1:9", cfg={})
+            _pol38 = R.StatusPoller(R.Pool([_be38], {}),
+                                     {"status_paths": ["/v1/status", "/metrics"]})
+            _pol38._get = _get38
+            _pol38._poll(_be38)
+            _rp38 = _be38.snapshot()["reported"] or {}
+            check("F6/D2: busy + a primary that carries NO instant rate -- the poll supplements "
+                  "the ONE remaining path ONCE and lands BOTH numbers (the average stays the "
+                  "average, the instant rate rides its own slot); serving and status_source "
+                  "belong to the primary and are untouched",
+                  _rp38.get("decode_tok_s") == 30.0 and _rp38.get("tok_s_now") == 55.0
+                  and _rp38.get("serving") == 2
+                  and _st38["calls"] == ["/v1/status", "/metrics"]
+                  and _be38.status_source == "/v1/status",
+                  "reported=%r calls=%r" % (_rp38, _st38["calls"]))
+            _st38b = {"calls": []}
+            def _get38b(be, path):
+                _st38b["calls"].append(path)
+                if path == "/v1/status":
+                    return 200, json.dumps({"activity": {"in_flight": 0},
+                                            "last_timings": {"predicted_per_second": 30.0}})
+                return 200, json.dumps({"live": {"queued": 0, "running": 1, "tok_s": 55.0}})
+            _be38b = R.Backend("idlebox", "http://127.0.0.1:9", cfg={})
+            _pol38b = R.StatusPoller(R.Pool([_be38b], {}),
+                                      {"status_paths": ["/v1/status", "/metrics"]})
+            _pol38b._get = _get38b
+            _pol38b._poll(_be38b)
+            check("F6/D2 cost law: an IDLE box pays ZERO extra probes -- the per-second slot only "
+                  "has screen meaning while something generates; idle boxes keep the old poll budget",
+                  _st38b["calls"] == ["/v1/status"]
+                  and (_be38b.snapshot()["reported"] or {}).get("tok_s_now") is None,
+                  "calls=%r reported=%r" % (_st38b["calls"], _be38b.snapshot()["reported"]))
+            _st38c = {"calls": []}
+            def _get38c(be, path):
+                _st38c["calls"].append(path)
+                if path == "/v1/status":
+                    return 200, json.dumps({"activity": {"in_flight": 2},
+                                            "last_timings": {"predicted_per_second": 30.0}})
+                return None, "refused"
+            _be38c = R.Backend("blindbox", "http://127.0.0.1:9", cfg={})
+            _pol38c = R.StatusPoller(R.Pool([_be38c], {}),
+                                      {"status_paths": ["/v1/status", "/metrics"]})
+            _pol38c._get = _get38c
+            _pol38c._poll(_be38c)
+            _rp38c = _be38c.snapshot()["reported"] or {}
+            check("F6/D2 fail-closed honesty: a failed supplement leaves the slot ABSENT (rmon's "
+                  "blind sentence catches it) and carries ZERO health weight -- the primary's "
+                  "verdict stands and no connect-failure debt is booked from the extra hop",
+                  _st38c["calls"] == ["/v1/status", "/metrics"]
+                  and _rp38c.get("tok_s_now") is None and _rp38c.get("decode_tok_s") == 30.0
+                  and _be38c.status_ok and _be38c.connect_failures == 0,
+                  "reported=%r ok=%s fails=%s calls=%r"
+                  % (_rp38c, _be38c.status_ok, _be38c.connect_failures, _st38c["calls"]))
+            _st38d = {"calls": []}
+            def _get38d(be, path):
+                _st38d["calls"].append(path)
+                if path == "/v1/status":
+                    return 200, json.dumps({"activity": {"in_flight": 2},
+                                            "last_timings": {"predicted_per_second": 30.0}})
+                # RAW 1e999 (not json.dumps: that would write the Infinity literal, which the
+                # json door already nulls) -- a real float inf sneaks through as a number
+                return 200, '{"live": {"queued": 0, "running": 1, "tok_s": 1e999}}'
+            _be38d = R.Backend("lyingbox", "http://127.0.0.1:9", cfg={})
+            _pol38d = R.StatusPoller(R.Pool([_be38d], {}),
+                                      {"status_paths": ["/v1/status", "/metrics"]})
+            _pol38d._get = _get38d
+            _pol38d._poll(_be38d)
+            _rp38d = _be38d.snapshot()["reported"] or {}
+            check("F6 last gate travels WITH the supplement: a lying /metrics cannot put an "
+                  "infinite 'instant' rate on the wire -- the extra hop obeys the SAME finite "
+                  "law as the primary sample (R4-B/F1 family), and the slot stays ABSENT",
+                  _st38d["calls"] == ["/v1/status", "/metrics"]
+                  and _rp38d.get("tok_s_now") is None and _rp38d.get("decode_tok_s") == 30.0
+                  and _be38d.status_ok,
+                  "reported=%r ok=%s calls=%r" % (_rp38d, _be38d.status_ok, _st38d["calls"]))
+            _st38e = {"calls": []}
+            def _get38e(be, path):
+                _st38e["calls"].append(path)
+                if path in ("/a0", "/v1/status"):
+                    return 200, json.dumps({"activity": {"in_flight": 2},
+                                            "last_timings": {"predicted_per_second": 30.0}})
+                return 200, json.dumps({"live": {"queued": 0, "running": 1, "tok_s": 55.0}})
+            _be38e = R.Backend("aritybox", "http://127.0.0.1:9", cfg={})
+            _pol38e = R.StatusPoller(R.Pool([_be38e], {}),
+                                      {"status_paths": ["/a0", "/v1/status", "/metrics"]})
+            _pol38e._get = _get38e
+            _pol38e._poll(_be38e)
+            _rp38e = _be38e.snapshot()["reported"] or {}
+            check("F6/D2 arity: the supplement budget is one best-effort hop per REMAINING status "
+                  "path -- that is the published wording's exact bound (the L1 rounds caught the "
+                  "'at most ONE' over-claim: a documented 3-path box gets exactly TWO extra probes, "
+                  "in path order; the default 2-path config keeps exactly ONE, locked above). "
+                  "Primary verdict and status_source untouched; first honest rate wins",
+                  _st38e["calls"] == ["/a0", "/v1/status", "/metrics"]
+                  and _rp38e.get("tok_s_now") == 55.0 and _rp38e.get("decode_tok_s") == 30.0
+                  and _be38e.status_source == "/a0",
+                  "reported=%r calls=%r src=%r" % (_rp38e, _st38e["calls"], _be38e.status_source))
+            _st38h = {"calls": []}
+            def _get38h(be, path):
+                _st38h["calls"].append(path)
+                if path == "/a0":
+                    return 404, ""      # tried and answered THIS tick -- a closed case
+                if path == "/v1/status":
+                    return 200, json.dumps({"activity": {"in_flight": 2},
+                                            "last_timings": {"predicted_per_second": 30.0}})
+                return 200, json.dumps({"live": {"queued": 0, "running": 1, "tok_s": 55.0}})
+            _be38h = R.Backend("deadfirstbox", "http://127.0.0.1:9", cfg={})
+            _pol38h = R.StatusPoller(R.Pool([_be38h], {}),
+                                      {"status_paths": ["/a0", "/v1/status", "/metrics"]})
+            _pol38h._get = _get38h
+            _pol38h._poll(_be38h)
+            _rp38h = _be38h.snapshot()["reported"] or {}
+            check("F6/D2 no-reprobe: the hop walks only the paths NOT YET TRIED this tick -- "
+                  "a path that already answered 404/timeout/garbage gets no permanent second "
+                  "visit every busy tick (L2/F2-1: re-probing the dead first path paid 3 calls "
+                  "per tick and doubled the serial timeout; after the fix the box pays EXACTLY "
+                  "the rejected full-concurrent model's traffic -- never more). The primary "
+                  "verdict/status_source and the 404's alive-proof (note_success) are untouched",
+                  _st38h["calls"] == ["/a0", "/v1/status", "/metrics"]
+                  and _rp38h.get("tok_s_now") == 55.0 and _rp38h.get("decode_tok_s") == 30.0
+                  and _be38h.status_source == "/v1/status" and _be38h.status_ok,
+                  "calls=%r reported=%r src=%r ok=%s"
+                  % (_st38h["calls"], _rp38h, _be38h.status_source, _be38h.status_ok))
+            _st38i = {"calls": []}
+            def _get38i(be, path):
+                _st38i["calls"].append(path)
+                if path == "/v1/status":
+                    return 200, json.dumps({"activity": {"in_flight": -5}})
+                if path == "/metrics":
+                    return 200, "strata_live_running -1\n"
+                return 404, ""
+            _be38i = R.Backend("negloadbox", "http://127.0.0.1:9", cfg={})
+            _pol38i = R.StatusPoller(R.Pool([_be38i], {}),
+                                      {"status_paths": ["/v1/status", "/metrics"]})
+            _pol38i._get = _get38i
+            _pol38i._poll(_be38i)
+            check("F6/D2 negative load is a lie, not a number: negative serving/queued on EITHER "
+                  "parse door (JSON and prometheus) rejects the WHOLE sample (R4-B/F1 family -- "
+                  "the non-finite gate's sign sibling; L2/P4: a truthy -5 believed busy also "
+                  "buys a probe every tick). Only the neutral skeleton survives -- no load "
+                  "value believed, no slot, honest verdict",
+                  not any(v is not None for v
+                          in (_be38i.snapshot()["reported"] or {}).values())
+                  and _st38i["calls"] == ["/v1/status", "/metrics"]
+                  and not _be38i.status_ok,
+                  "reported=%r calls=%r ok=%s"
+                  % (_be38i.snapshot()["reported"], _st38i["calls"], _be38i.status_ok))
+            _src38 = open(ROUTER, encoding="utf-8").read()
+            _ban38 = 'setdefault("' + "decode" + "_tok_s"   # assembled at runtime: this lock
+            # must not trip its own ban (CI-2 doctrine), and the ban names the MECHANISM --
+            # a slot being back-filled by a second, different-scale source
+            check("F6/D6: the setdefault-onto-decode_tok_s shape is banned in router.py -- one "
+                  "number slot fed by two time scales is how F6 was born; the ban travels by "
+                  "shape, not by memory", _ban38 not in _src38,
+                  "found=%r" % (_ban38 in _src38,))
         finally:
             _term(proc4)
             try:
@@ -2458,6 +2643,43 @@ def main():
                 proc4.kill()
             c.kill()
             d.kill()
+
+        # F7/A (DV-R30): cur_req_age_s -- the router's OWN stage clock. Stamped at the
+        # 0->nonzero inflight edge per box, None once the box empties: prefill needs no
+        # box cooperation to stop being a void (owner: every stage must read as a number).
+        _fb7 = FakeStrata(9131, "fb7", hold=2.5, serial=True)
+        _fb7.start()
+        _rp7 = subprocess.Popen(
+            [sys.executable, ROUTER,
+             "--backend", '{"id":"B7","url":"http://127.0.0.1:9131","priority":0}',
+             "--listen", "127.0.0.1", "--port", "9132",
+             "--status-interval", "0.3", "--log-level", "WARNING"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            check("F7/A lab router starts", wait_for(lambda: get(9132, "/healthz")[0] == 200, 20))
+            _th7 = threading.Thread(target=lambda: call(9132, "/v1/messages", conv("f7a")),
+                                    daemon=True)
+            _th7.start()
+            _ok7 = wait_for(lambda: (stats(9132)["backends"][0].get("cur_req_age_s") or 0) > 0.2, 8)
+            _a71 = stats(9132)["backends"][0].get("cur_req_age_s")
+            time.sleep(0.9)
+            _a72 = stats(9132)["backends"][0].get("cur_req_age_s")
+            _th7.join(timeout=20)
+            _ok7b = wait_for(lambda: stats(9132)["backends"][0].get("cur_req_age_s") is None, 8)
+            check("F7/A cur_req_age_s: >0 while in flight, grows across polls, None once "
+                  "the box is empty -- the stage clock is the router's own account, no box "
+                  "field required (DV-R30 prefill visibility; negative shapes die at rmon's "
+                  "reader, locked monitor-side)",
+                  _ok7 and _a71 is not None and _a72 is not None and _a72 > _a71 and _ok7b,
+                  "ages=%r->%r empty-ok=%s" % (_a71, _a72, _ok7b))
+        finally:
+            _term(_rp7)
+            try:
+                _rp7.wait(timeout=5)
+            except Exception:
+                _rp7.kill()
+            _fb7.kill()
 
         # atomic placement: a burst of new conversations cannot breach the capped peer
         c2 = FakeStrata(C_PORT, "c", hold=1.2, serial=True)
@@ -3747,7 +3969,7 @@ def main():
         _ver = subprocess.run([sys.executable, ROUTER, "--version"], capture_output=True,
                               text=True, timeout=30).stdout.strip()
         check("S9: --version speaks the shipped release (the bump is the release note's first line)",
-              _ver == "1.1.0", _ver)
+              _ver == "1.2.0", _ver)
         _TERMS = ("sticky_hits", "new_placements", "migrations", "pinned", "last_resort",
                   "overflow_placements", "overflow_rollbacks", "overflow_fizzles",
                   "overflow_evictions", "operator_cancelled", "passthrough_gets",
@@ -6654,6 +6876,313 @@ def main():
             _fb24.close()
         except OSError:
             pass
+
+    # ================= S36: endpoint-death reassignment laws (DV-R28) =========
+    # Characterization/REGRESSION locks sealed by the round's live battery
+    # (evidence dir strata-v120-r28/battery_failover.py: 12/12 GREEN against
+    # the UNMODIFIED tree 70e1656, log battery_failover_run5_seal.txt). The
+    # owner's failover directive is MET by the mechanisms that ship today, so
+    # these locks land GREEN by design -- the charter books that honestly;
+    # there is no fix here to be red-first against. What they pin is the LAW
+    # the battery measured, in-process, zero ports, zero threads (":9" is the
+    # house discard port, never bound).
+    import json as _j36
+
+    def _kb36(uid=None, first="ONE", hdr=None):
+        _o = {"model": "m", "messages": [{"role": "user", "content": first}]}
+        if uid is not None:
+            _o["metadata"] = {"user_id": uid}
+        return _j36.dumps(_o).encode()
+
+    _k36a = R.affinity_key_of("/v1/messages", _kb36("same", "ONE"), {})
+    _k36b = R.affinity_key_of("/v1/messages", _kb36("same", "ONE"), {})
+    _k36c = R.affinity_key_of("/v1/messages", _kb36("same", "TWO"), {})
+    check("S36/K1: affinity is TWO-LEVEL -- scope + lane(hash of the stable prompt prefix): the same conversation's turns share one key, and ONE different first turn is a DIFFERENT lane -- the separation that keeps one Claude Code session's parallel subagents from piling onto one box while the second box idles (the production observation the law answers); this exact shape error cost the round's own probe battery a false miss",
+          _k36a == _k36b and _k36a != _k36c, "%r vs %r / %r" % (_k36a[:14], _k36b[:14], _k36c[:14]))
+    _k36w = R.affinity_key_of("/v1/messages", _kb36("   ", "ONE"), {})
+    _k36n = R.affinity_key_of("/v1/messages", _kb36(None, "ONE"), {})
+    check("S36/K2: a whitespace-only metadata.user_id is ABSENT, not a scope -- the key equals the no-user_id key for the same first turn (pre-1.2.12 semantics kept: three spaces count as nobody home)",
+          _k36w == _k36n, "%r vs %r" % (_k36w, _k36n))
+    _k36i = R.affinity_key_of("/v1/messages", _kb36(1, "ONE"), {})
+    _k36s = R.affinity_key_of("/v1/messages", _kb36("1", "ONE"), {})
+    check("S36/K3: int 1 and string \"1\" user_ids are DIFFERENT scopes -- str() flattening once aliased five distinct sessions into one lane (stress P2); _dump keeps the JSON type",
+          _k36i != _k36s, "%r vs %r" % (_k36i[:14], _k36s[:14]))
+    _k36h1 = R.affinity_key_of("/v1/messages", _kb36("same", "ONE"), {"x-strata-affinity": "hh"})
+    _k36h2 = R.affinity_key_of("/v1/messages", _kb36("other", "TWO"), {"x-strata-affinity": "hh"})
+    check("S36/K4: an x-strata-affinity header IS the whole scope, body-independent -- one header over two different bodies is ONE lane (the explicit pin / debugging door)",
+          _k36h1 == _k36h2 and _k36h1.startswith("hdr:"), "%r vs %r" % (_k36h1[:16], _k36h2[:16]))
+
+    _j36be = R.Backend("j36", "http://127.0.0.1:9", "", cfg={})
+    _j36base = _j36be._score_locked()
+    _j36samples = [_j36be.load_score() for _ in range(200)]
+    check("S36/J1: load_score = the monitor's own _score_locked + random.random() 'jitter spreads ties' -- an idle box's base is stable across calls and every sample lands inside [base, base+1) with more than one distinct value: the spread is real, and too small to outvote any load",
+          _j36be._score_locked() == _j36base and all(_j36base <= v < _j36base + 1.0 for v in _j36samples)
+          and len(set(_j36samples)) > 1,
+          "base=%r span=%.6f distinct=%d" % (_j36base, max(_j36samples) - min(_j36samples), len(set(_j36samples))))
+    _j36x = R.Backend("j36x", "http://127.0.0.1:9", "", cfg={})
+    _j36y = R.Backend("j36y", "http://127.0.0.1:9", "", cfg={})
+    _j36y.begin()
+    _j36pair = all(_j36x.load_score() < _j36y.load_score() for _ in range(50))
+    check("S36/J2: the weights make steering arithmetic, not luck -- inflight weighs 1000 (queued 60, serving-over-one 45, DOWN +1e9) against a jitter under 1, so a box carrying ONE in-flight request can NEVER out-sort an idle peer's tie-break: fresh lanes steer away from busy boxes by construction",
+          _j36pair, "50 pairs, x idle vs y inflight=1")
+
+    _m36A = R.Backend("a36", "http://127.0.0.1:9", "", cfg={})
+    _m36B = R.Backend("b36", "http://127.0.0.1:9", "", cfg={})
+    _m36pool = R.Pool([_m36A, _m36B], {})
+    _m36be, _m36why, _m36res, _ = _m36pool.pick("k36lane", pin="a36")
+    _m36A.state = R.DOWN
+    _m36A.down_until = time.monotonic() + 60.0
+    _m36mig0 = _m36pool.metrics["migrations"]
+    _m36be2, _m36why2, _m36res2, _ = _m36pool.pick("k36lane")
+    check("S36/M1: a lane whose HOME went DOWN migrates, it never fails -- the next pick answers 'migrated' reserved on the live peer, migrations++ and the dead home's migrations_from++ book the move, and the lane's affinity is re-homed (the migration log's own 'one cold prompt re-read expected' cost)",
+          _m36why2 == "migrated" and _m36res2 and _m36be2.id == "b36"
+          and _m36pool.metrics["migrations"] == _m36mig0 + 1
+          and _m36A.stats["migrations_from"] == 1
+          and _m36pool._affinity_get("k36lane") == "b36",
+          "why=%r id=%s mig=%s from=%s home=%r" % (_m36why2, _m36be2.id, _m36pool.metrics["migrations"], _m36A.stats["migrations_from"], _m36pool._affinity_get("k36lane")))
+    _m36be3, _m36why3, _, _ = _m36pool.pick("k36lane")
+    check("S36/M2: no ping-pong -- the turn after a migration reads 'sticky' on the new home while the exile note remembers the dead origin for the homecoming law; the corpse never takes the lane back by chance",
+          _m36why3 == "sticky" and _m36be3.id == "b36",
+          "why=%r id=%s" % (_m36why3, _m36be3.id))
+    _m36fresh = [_m36pool.pick("k36new%d" % _n36) for _n36 in range(6)]
+    check("S36/M3: new conversations avoid the DOWN box entirely -- every fresh key lands 'placed' on the live peer while the corpse sits in its down-cooldown (the half-open trial belongs to recovery, no new lane queues behind a dead box)",
+          all(w == "placed" and r and b.id == "b36" for b, w, r, _t in _m36fresh),
+          str([(b.id, w) for b, w, _, _t in _m36fresh]))
+    _m36pm0 = _m36pool.metrics["pin_misses"]
+    _m36be4, _m36why4, _m36res4, _ = _m36pool.pick("k36pinned2", pin="a36")
+    check("S36/M4: a pin to a DOWN box degrades, never dies -- pin_misses++ and the turn gets normal placement reserved on a live box: '200 over stubbornness', an operator pin cannot force a 502 or a stall",
+          _m36why4 == "placed" and _m36res4 and _m36be4.id == "b36"
+          and _m36pool.metrics["pin_misses"] == _m36pm0 + 1,
+          "why=%r id=%s misses=%s" % (_m36why4, _m36be4.id, _m36pool.metrics["pin_misses"]))
+    _m36dA = R.Backend("d36a", "http://127.0.0.1:9", "", cfg={})
+    _m36dB = R.Backend("d36b", "http://127.0.0.1:9", "", cfg={})
+    _m36dpool = R.Pool([_m36dA, _m36dB], {})
+    for _b36d in (_m36dA, _m36dB):
+        _b36d.state = R.DOWN
+        _b36d.down_until = time.monotonic() + 60.0
+    _m36lr0 = _m36dpool.metrics["last_resort"]
+    _m36bel, _m36whyl, _m36resl, _ = _m36dpool.pick("k36alldead")
+    check("S36/M5: with EVERY box cooling down the answer is the named last-resort forward -- reason 'last_resort', unreserved, counter++: the one door that forwards into a cooldown box, and it speaks its name (stress Q2/F2 lineage; the battery's own e2e proof is sealed in battery_failover_run5_seal.txt)",
+          _m36whyl == "last_resort" and not _m36resl
+          and _m36dpool.metrics["last_resort"] == _m36lr0 + 1,
+          "why=%r res=%s n=%s" % (_m36whyl, _m36resl, _m36dpool.metrics["last_resort"]))
+
+    print("S37) DV-R28/F4 re-anchor: the LIVE leg speaks BYTE RATE ONLY -- the relay counts forwarded bytes PER CHUNK into live_bytes_total and the poller's heartbeat converts the window delta into live_bytes_s (bytes/s). The old live_tok_s (bytes/4 dressed as tok/s) is BANNED BY THE OWNER'S RULING after production measured a 61x overstatement (1603 vs 26.2): on Claude-shaped SSE every event carries a 100-250-byte JSON envelope around 1-2 tokens, so wire-bytes/4 is not a token rate -- tok/s claims belong to the box's own measurement (reported.tok_s), which the router only relays. Freshness law unchanged (silence past max(3*status_interval, 5s) -> None, never a frozen number). Additive /stats fields only: the dispatch-gate contract is re-checked HERE on the post-F4 face (C1), ground truth locks ride G1/G2, and the pre/post digest-parity fixture rides outside the suite (strata-v120-r28/stats_dump_pre_f3.json)")
+    _b37i = R.Backend("u37", "http://127.0.0.1:9", "", cfg={})
+    _sn37i = _b37i.snapshot()
+    check("S37/U1: a newborn box states the live leg in BOTH places -- live_bytes_total == 0 and live_bytes_s IS NONE (not 0.0: nothing is generating right now; the chunk clock rides the _CLOCK_NEVER sentinel so the freshness gate speaks from birth), and the snapshot carries live_bytes + live_bytes_s ALWAYS with live_tok_s GONE from both the object and the snapshot -- the cap_slots additive doctrine plus the F4 name ban (a lying field name must not survive under any alias)",
+          getattr(_b37i, "live_bytes_total", None) == 0
+          and "live_bytes_s" in _b37i.__dict__ and _b37i.live_bytes_s is None
+          and "live_tok_s" not in _b37i.__dict__
+          and _b37i.live_chunk_t == float("-inf")
+          and _sn37i.get("live_bytes") == 0 and "live_bytes_s" in _sn37i
+          and "live_tok_s" not in _sn37i,
+          "init=%r/%r/%r snapshot=%r/%r" % (
+              getattr(_b37i, "live_bytes_total", None),
+              getattr(_b37i, "live_bytes_s", "ABSENT"),
+              getattr(_b37i, "live_chunk_t", "ABSENT"),
+              _sn37i.get("live_bytes"), _sn37i.get("live_bytes_s", "ABSENT")))
+    _b37u = R.Backend("u37b", "http://127.0.0.1:9", "", cfg={})
+    try:
+        with _b37u.lock:
+            _b37u._live_prev_total = 0
+            _b37u._live_prev_t = 100.0
+            _b37u.live_bytes_total = 4000
+            _b37u.live_chunk_t = 100.9
+            _b37u._live_tick_locked(101.0)
+            _tv37a = _b37u.live_bytes_s
+            _b37u._live_tick_locked(102.0)
+            _tv37b = _b37u.live_bytes_s
+            _b37u._live_tick_locked(200.0)
+            _tv37c = _b37u.live_bytes_s
+    except AttributeError:
+        _tv37a = _tv37b = _tv37c = "ABSENT"
+    check("S37/U2: the tick converts at the PLAIN byte rate and lets FRESHNESS speak -- 4000 forwarded bytes in a 1.0s window = 4000.0 bytes/s (F4: NOT 1000.0 -- the /4 that created the 61x was removed at the source); the next window with no new chunk reads an honest 0.0 while still fresh (a pause between chunks is not blindness); silence past max(3*status_interval, 5s) goes None -- _score_locked's freshness law reused, because a frozen number is a lie about now",
+          _tv37a == 4000.0 and _tv37b == 0.0 and _tv37c is None,
+          "1s=%r 2s=%r stale=%r" % (_tv37a, _tv37b, _tv37c))
+    _L37_RTR, _L37_BOX = 9128, 9129   # 2026-12-08 census: the free gap; explicit ports, proven free below before spawn (S25 lab rule)
+    _p37r = None
+    _box37 = None
+    try:
+        for _pp37 in (_L37_RTR, _L37_BOX):
+            _sk37 = socket.socket()
+            try:
+                _sk37.bind(("127.0.0.1", _pp37))
+            finally:
+                _sk37.close()
+        _srv37 = {"n": 0}
+
+        class _H37(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/v1/status"):
+                    # F4: the lab box DECLARES its own generation rate in the REAL
+                    # llama.cpp/Strata shape (last_timings.predicted_per_second) --
+                    # the ground-truth leg the router must relay untouched as
+                    # `reported.decode_tok_s`; G1 measures the wire-vs-declared ratio honestly.
+                    _bj37 = json.dumps({"serving": _srv37["n"], "queued": 0,
+                                        "last_timings": {"predicted_per_second": 20.0}}).encode()
+                    self.send_response(200)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(_bj37)))
+                    self.end_headers()
+                    self.wfile.write(_bj37)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                _n37 = int(self.headers.get("content-length") or 0)
+                self.rfile.read(_n37)
+                _srv37["n"] += 1
+                try:
+                    self.send_response(200)
+                    self.send_header("content-type", "text/event-stream")
+                    self.end_headers()
+                    try:
+                        for _i37 in range(40):
+                            self.wfile.write(b'data: {"i": %d, "pad": "%s"}\n\n' % (_i37, b"p" * 140))
+                            self.wfile.flush()
+                            time.sleep(0.15)
+                    except OSError:
+                        pass
+                finally:
+                    _srv37["n"] -= 1
+
+        _box37 = ThreadingHTTPServer(("127.0.0.1", _L37_BOX), _H37)
+        threading.Thread(target=_box37.serve_forever, daemon=True).start()
+        with open("s37_cfg.json", "w") as _f37c:
+            json.dump({"listen": "127.0.0.1", "port": _L37_RTR,
+                       "status_interval": 0.4,
+                       "backends": [{"id": "L37", "url": "http://127.0.0.1:%d" % _L37_BOX}]},
+                      _f37c)
+        _err37 = "s37_err.txt"
+        with open(_err37, "wb") as _ef37:
+            _p37r = subprocess.Popen(
+                [sys.executable, ROUTER, "--config", "s37_cfg.json", "--log-level", "WARNING"],
+                stdout=_ef37, stderr=_ef37)
+            _up37 = False
+            _t37u = time.monotonic()
+            while time.monotonic() - _t37u < 15:
+                try:
+                    socket.create_connection(("127.0.0.1", _L37_RTR), timeout=1).close()
+                    _up37 = True
+                    break
+                except OSError:
+                    time.sleep(0.2)
+
+        def _bx37():
+            for _bx in stats(_L37_RTR)["backends"]:
+                if _bx["id"] == "L37":
+                    return _bx
+            return {}
+
+        _e37a = _bx37()
+        check("S37/E1: before any request the lab box reads live_bytes_s NONE and live_bytes 0 -- an idle box publishes BLIND-by-doctrine, never a 0.0 dressed as measurement (the negative half of the owner requirement: whatever number arrives must be about RIGHT NOW)",
+              _up37 and _e37a.get("live_bytes_s") is None and _e37a.get("live_bytes") == 0,
+              "up=%s live_bytes_s=%r live_bytes=%r" % (
+                  _up37, _e37a.get("live_bytes_s", "ABSENT"), _e37a.get("live_bytes", "ABSENT")))
+
+        _got37 = {}
+
+        def _stream37():
+            try:
+                _got37["r"] = call(_L37_RTR, "/v1/messages",
+                                   {"model": "lab",
+                                    "messages": [{"role": "user", "content": "s37 live stream"}]},
+                                   timeout=30.0)
+            except Exception as _e37t:
+                _got37["r"] = ("EXC", repr(_e37t))
+
+        _th37 = threading.Thread(target=_stream37)
+        _th37.start()
+        _tv37 = None
+        _gt37 = {}
+        _t37e2 = time.monotonic()
+        while time.monotonic() - _t37e2 < 8.0:
+            _v37 = _bx37().get("live_bytes_s")
+            if _v37 is not None and 500.0 <= _v37 <= 2500.0:
+                _tv37 = _v37
+                _gt37 = _bx37()
+                break
+            time.sleep(0.2)
+        _mid37 = _th37.is_alive()
+        check("S37/E2: MID-STREAM, before the batch ends, /stats answers live_bytes_s inside the lab's OWN wire band [500,2500] B/s while the stream thread is still open -- F4 ground truth: the lab streams 167-byte frames every 0.15s (~1113 B/s), so the byte-rate reading MUST land in this band; the old bytes/4-as-tok/s reading (~278) mathematically cannot, which retires the owner-rejected 61x caliber by measurement, not by wording",
+              _tv37 is not None and _mid37,
+              "live_bytes_s=%s stream_open=%s t=%.2fs" % (_tv37, _mid37, time.monotonic() - _t37e2))
+        _lb37a = _bx37().get("live_bytes", -1)
+        time.sleep(1.0)
+        _lb37b = _bx37().get("live_bytes", -1)
+        check("S37/E3: two /stats reads 1s apart, WHILE the stream thread is still open, show live_bytes strictly MOVING (delta > 0) -- the per-chunk accounting is what the estimate divides; a batch-end-only counter cannot pass this row mid-stream",
+              _th37.is_alive() and _lb37a > 0 and _lb37b > _lb37a,
+              "live_bytes %r -> %r open=%s" % (_lb37a, _lb37b, _th37.is_alive()))
+        _th37.join(timeout=30.0)
+        _t37e4 = time.monotonic()
+        _gone37 = None
+        while time.monotonic() - _t37e4 < 18.0:
+            if _bx37().get("live_bytes_s", 0.0) is None:
+                _gone37 = time.monotonic() - _t37e4
+                break
+            time.sleep(0.3)
+        _fin37 = _got37.get("r", (None,))[0]
+        check("S37/E4: after the stream completes (status 200) the number DECAYS TO NONE within the freshness horizon (max(3*status_interval, 5s) silence + poller granularity; deadline 18s) -- the live leg goes blind ON SCHEDULE instead of freezing at its last measurement, and the stream itself was served end-to-end",
+              _gone37 is not None and _fin37 == 200,
+              "decay_t=%s final_status=%r" % (
+                  None if _gone37 is None else round(_gone37, 2), _fin37))
+        _st37 = stats(_L37_RTR)
+        _bc37 = _bx37()
+        check("S37/C1: the dispatch-gate contract survives the landing -- every field the owner-side dispatch_precheck._digest names (router.overflow_pending int; per box accepting bool / state str / inflight int / reported.serving+queued present) is present and typed on this LIVE post-F3 surface, and the two live-leg fields joined the snapshot additively without touching any of them (the pre/post fixture parity re-runs at ship against stats_dump_pre_f3.json; the digest itself is the owner's file and re-runs there via RPRE_FIXTURE)",
+              isinstance(_st37.get("version"), str)
+              and isinstance(_st37.get("router"), dict)
+              and isinstance(_st37["router"].get("overflow_pending"), int)
+              and isinstance(_bc37.get("accepting"), bool)
+              and isinstance(_bc37.get("state"), str)
+              and isinstance(_bc37.get("inflight"), int)
+              and isinstance(_bc37.get("reported"), dict)
+              and all(_k37 in _bc37["reported"] for _k37 in ("serving", "queued"))
+              and "live_bytes" in _bc37 and "live_bytes_s" in _bc37,
+              "missing=%r" % ([_k37 for _k37 in ("live_bytes", "live_bytes_s") if _k37 not in _bc37],))
+        # F4 ground-truth rows: the two rate channels must be DISTINCT numbers about
+        # different units -- the box's declared tok_s relayed untouched, and the wire
+        # byte rate measured on the SAME live window. If a future edit re-divides by 4
+        # "for convenience", G1's band or ratio breaks on its own, without a wording check.
+        _g1_ok = False
+        _g1_why = ""
+        try:
+            _rt37 = (_gt37.get("reported") or {}).get("decode_tok_s")
+            _bw37 = _gt37.get("live_bytes_s")
+            _ratio37 = (_bw37 / _rt37) if (_rt37 and _bw37) else None
+            _g1_ok = (_rt37 == 20.0 and _bw37 is not None and 500.0 <= _bw37 <= 2500.0
+                      and _ratio37 is not None and 10.0 <= _ratio37 <= 200.0)
+            _g1_why = "reported.decode_tok_s=%r live_bytes_s=%r ratio=%r" % (_rt37, _bw37, _ratio37)
+        except Exception as _e37g:
+            _g1_why = repr(_e37g)
+        check("S37/G1: the box's OWN declared rate arrives RELAYED UNTOUCHED (reported.decode_tok_s == 20.0, the lab's last_timings declaration; decode_tok_s is the relay's OWN pre-F4 contract name -- rmon reads it, and this lock cites the contract, not an invention) while the live byte rate sits in the wire band, and the wire/tok ratio lands in [10,200] B/token -- proof the two channels measure DIFFERENT units; bytes/4-as-tok/s would force the ratio toward ~1/4x... it would make live_bytes_s == 278 and fail the band outright (the 61x caliber cannot return by accident)",
+              _g1_ok, _g1_why)
+        check("S37/G2: the field name live_tok_s is DEAD in the wire body -- json of the whole /stats snapshot contains the token zero times (ban by shape at the export surface; a lying name kept 'for compatibility' is how a retired caliber walks back in)",
+              "live_tok_s" not in json.dumps(_st37, default=str),
+              "found=%r" % ("live_tok_s" in json.dumps(_st37, default=str),))
+    except Exception as _e37:
+        check("S37/lab: the live-leg lab built and ran (any death lands HERE with its repr -- never a silent skip; the rows above show what they reached)",
+              False, repr(_e37))
+    finally:
+        if _p37r is not None:
+            _p37r.terminate()
+            try:
+                _p37r.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                _p37r.kill()
+                _p37r.wait()
+        if _box37 is not None:
+            try:
+                _box37.shutdown()
+                _box37.server_close()
+            except Exception:
+                pass
 
     print("S25) DV-R13: the x-strata-* prefix law sits at the ONE request-side egress (A1 -- un-enumerated names, incl. a forged x-strata-input-tokens, used to forward verbatim), the malformed header-line SWALLOWERS die NAMED before the stdlib parse can eat the headers behind them (A2; r15_foldsig + r15sig2 drew the line at measured damage: ugly-but-parsed names like 'x(bad:' keep forwarding), the count-preview token rides the expose gate (A5), all SEVEN drain doors flag FIRST (A6), the read-timeout truth in help and README (A4), the Tests line is lexical now (A3), plus the round-14 lab rule: explicit ports, proven free before spawn")
     _S25_BOX, _S25_RTR = 9121, 9120          # A1 prefix law (live)

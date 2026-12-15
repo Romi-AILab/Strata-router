@@ -19,15 +19,21 @@
 import ctypes
 import ctypes.wintypes   # FILETIME/DWORD 屬子模組,只 import ctypes 拿不到(R1 自審latent)
 import collections     # deque:watchdog.log 封鎖期積壓帽(D''4 累積重試,R2A/P2-2)
+import copy
 import glob
+import http.client    # 探活收口:InvalidURL 屬 HTTPException 子孫(OSError 抓不到,L1b-1)
 import hashlib
 import json
-import msvcrt
 import os
 import re
+import signal
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rmon  # noqa: E402  (借用 state_dir/http_get_safe/clean/控制台小工具;無 POST)
@@ -36,6 +42,195 @@ DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 _PROCESS_QUERY_LIMITED = 0x1000
 _STILL_ACTIVE = 259
+
+ON_NT = (os.name == "nt")
+if ON_NT:
+    # 死亡點具名(F1):msvcrt 是 nt 獨有模組 -- 頂層無條件 import 會讓 Mac 上的
+    # `import launch` 在看到任何選單之前就 ImportError。加閘,不是刪功能:閘後的
+    # import 不在模組頂層(AST 鎖測罩 + 「擋掉 msvcrt 仍能 import」死亡點演練),
+    # nt 行為一位元組不變(整套 Windows 測試就是它的鎖)。
+    import msvcrt
+
+
+# ---------------------------------------------------------------- POSIX 孿生層(F1)
+# 適配器教義:nt 本體一位元組不動;調度在每個公共函式第一行
+# `if not ON_NT: return 孿生(...)`。孿生用 POSIX 的 kernel/CLI oracle
+# (os.kill / ps / lsof / fcntl),失敗一律 None/False -- 保守方向與 nt 同:
+# 證明不了就不宣稱(三因子/血統/埠主),準則同「查無 -> None」。
+
+_POSIX_CREATED_TOL = 5.0   # etime 秒級解析 + 兩次讀取漂移的上限(容差核可,非等號冒充)
+
+
+def _pid_alive_posix(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True        # 別人的程序:「存在」是唯一該知道的事(三因子照樣拒殺)
+    except OSError:
+        return False
+
+
+def _etime_to_secs(raw):
+    """ps -o etime= 的 "[[dd-]hh:]mm:ss" -> 秒;任何壞形 -> None(純解析,雙平台可燒)。"""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    days = 0
+    if "-" in s:
+        head, s = s.split("-", 1)
+        if not head.isdigit():
+            return None
+        days = int(head)
+    parts = s.split(":")
+    if not 2 <= len(parts) <= 3 or not all(p.isdigit() for p in parts):
+        return None
+    nums = [int(p) for p in parts]
+    if len(nums) == 2:
+        nums = [0] + nums
+    hh, mm, sec = nums
+    return ((days * 24 + hh) * 60 + mm) * 60 + sec
+
+
+def _ps_out(args, pid):
+    try:
+        r = subprocess.run(args + [str(int(pid))],
+                           capture_output=True, text=True, timeout=5)
+        return (r.stdout or "").strip() or None
+    except Exception:
+        return None
+
+
+def _get_created_posix(pid):
+    """POSIX 沒有廉價的 kernel 建立時間 oracle(F1 盤點):以 ps etime 近似 --
+    整數 epoch = now - etime,配對 _pid_matches_posix 的容差核可,不裝精確。"""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    secs = _etime_to_secs(_ps_out(["ps", "-o", "etime=", "-p"], pid))
+    if secs is None:
+        return None
+    return int(time.time() - secs)
+
+
+def _image_name_posix(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    return _ps_out(["ps", "-o", "comm=", "-p"], pid)
+
+
+def _pid_matches_posix(rec):
+    """三因子 POSIX 版:活著 ∧ 建立時間在容差內 ∧ 映像名 python*。
+    任何一環缺/不符 => False(拒殺) -- 殺無赦禁令不隨平台鬆綁。"""
+    if not isinstance(rec, dict):
+        return False
+    pid, created = rec.get("pid"), rec.get("created")
+    if not isinstance(pid, int) or pid <= 0 or not isinstance(created, int):
+        return False
+    if not _pid_alive_posix(pid):
+        return False
+    live = _get_created_posix(pid)
+    if live is None or abs(live - created) > _POSIX_CREATED_TOL:
+        return False
+    img = (_image_name_posix(pid) or "").lower()
+    return os.path.basename(img).startswith("python") if img else False
+
+
+def _port_owner_posix(port):
+    """TCP LISTEN 持有者 pid -- lsof 唯讀 kernel 表(零 connect、零 bind);
+    查無/lsof 缺席/任何異常 -> None(由 do_start「證明不了就不寫血統」承接)。"""
+    try:
+        r = subprocess.run(["lsof", "-nP", "-iTCP:%d" % int(port), "-sTCP:LISTEN", "-t"],
+                           capture_output=True, text=True, timeout=10)
+        for ln in (r.stdout or "").splitlines():
+            ln = ln.strip()
+            if ln.isdigit():
+                return int(ln)
+        return None
+    except Exception:
+        return None
+
+
+def _popen_detach_kwargs():
+    """起 router 的脫殼參數:nt 保持 kernel32 語意位元級不變(DETACHED + 新群組,
+    父死子活);POSIX 的等價物 = start_new_session(子脫離父工作階段,同樣不死於殼)。"""
+    if ON_NT:
+        return {"creationflags": DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _taskkill_posix(pid, force=False):
+    try:
+        os.kill(int(pid), signal.SIGKILL if force else signal.SIGTERM)
+        return True
+    except OSError:
+        return False       # 查無/無權:與 taskkill 非零退出同義
+
+
+def _py_procs_posix():
+    """[R] 的 POSIX 腿:ps 只讀;列 python* 進程,消費欄位子集與 PowerShell 腿
+    同名同義(NT 腿另有 Name 欄本殼未用;消費的 ProcessId/ParentProcessId/
+    CommandLine 三者齊),show_procs 一位元組不用改。"""
+    try:
+        r = subprocess.run(["ps", "-axo", "pid=,ppid=,command="],
+                           capture_output=True, text=True, timeout=20)
+    except Exception:
+        return []
+    rows = []
+    for ln in (r.stdout or "").splitlines():
+        parts = ln.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        cmd = parts[2].strip()
+        if os.path.basename(cmd.split(" ")[0]).lower().startswith("python"):
+            rows.append({"ProcessId": pid, "ParentProcessId": ppid, "CommandLine": cmd})
+    return rows
+
+
+def _lock_acquire_posix(path):
+    """值守單例鎖 POSIX 孿生:flock(LOCK_EX|LOCK_NB) -- 非阻塞是鐵律(待機每拍
+    重試制;阻塞鎖會凍面板的拍,與 nt 拒采 LK_LOCK 同條律)。被搶 ->
+    BlockingIOError(OSError 的子孫) -> 沿用既有 except 空手關檔回 None。
+    紀律同 nt:鎖到手才把元資料 pid 寫 offset 1024(鎖區外,待機窗可直讀)。"""
+    fd = None
+    try:
+        import fcntl
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.lseek(fd, LOCK_META_OFF, os.SEEK_SET)
+        os.write(fd, ("%-24d" % os.getpid())[:24].encode("ascii"))
+        return fd
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+
+
+def _lock_release_posix(fd):
+    if fd is None:
+        return
+    try:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)                   # close 亦讓 OS 自動釋放,雙保險(同 nt)
+    except OSError:
+        pass
 
 
 def router_dir():
@@ -58,7 +253,7 @@ def router_py():
 
 
 # M2-B/P3-4:同一句「兩條出路」在 status/[S]/[G]/[C] 四處共用 -- 朋友不該在
-# 任何一處看到只提環境變數的死路,另一條(姊妹目錄)同样是正路。
+# 任何一處看到只提環境變數的死路,另一條(姊妹目錄)同樣是正路。
 _NO_ROUTER_HINT = ("先設環境變數 STRATA_ROUTER_DIR,或把 router 放在本目錄的姊妹資料夾"
                    "(monorepo 的 router/,或獨立的 strata-router/)。")
 
@@ -95,6 +290,8 @@ def _console_input_attached():
     """stdin 是真的 console 輸入柄才算數。NUL 字元裝置能過 isatty()(CPython
     只認 GetFileType==CHAR),但它沒有 console mode、msvcrt 讀不到 q -- 常駐面板
     會永不結束(M3-B/P2-1:`go < /dev/null`/`<nul`/部分排程壳踩中)。"""
+    if not ON_NT:
+        return True        # POSIX 無 console-mode 之殤:isatty 把關在 _stdin_tty,已在路上
     try:
         mode = ctypes.c_ulong()
         return bool(ctypes.windll.kernel32.GetConsoleMode(
@@ -123,6 +320,8 @@ def _open_process(pid):
 
 
 def pid_alive(pid):
+    if not ON_NT:
+        return _pid_alive_posix(pid)
     if not isinstance(pid, int) or pid <= 0:
         return False
     h = _open_process(pid)
@@ -144,6 +343,8 @@ def pid_alive(pid):
 
 def get_created(pid):
     """進程建立時間(FILETIME int);拿不到回 None(舊格式兼容用)。"""
+    if not ON_NT:
+        return _get_created_posix(pid)
     if not isinstance(pid, int) or pid <= 0:
         return None
     h = _open_process(pid)
@@ -168,6 +369,8 @@ def get_created(pid):
 
 
 def image_name(pid):
+    if not ON_NT:
+        return _image_name_posix(pid)
     if not isinstance(pid, int) or pid <= 0:
         return None
     h = _open_process(pid)
@@ -191,6 +394,8 @@ def image_name(pid):
 def pid_matches(rec):
     """rec = {"pid":N,"created":FILETIME|null} -> 是否仍是「我們記錄的那個進程」。
     三因子:活著 + 建立時間相符 + 映像檔是 python*。任何一环缺/不符 => False(拒殺)。"""
+    if not ON_NT:
+        return _pid_matches_posix(rec)
     if not isinstance(rec, dict):
         return False
     pid, created = rec.get("pid"), rec.get("created")
@@ -253,7 +458,7 @@ def clear_pid():
 
 def healthz_at(cfg, timeout=2.0):
     """回 (alive, version|None, kind|None)。503=活著但全盒 DOWN,仍算活。
-    任何底層炸點都吃下(F1:router 沒跑時本殼必須还能說話,不能 traceback)。
+    任何底層炸點都吃下(F1:router 沒跑時本殼必須還能說話,不能 traceback)。
     cfg 由呼叫方注入 -- do_start_core 不得重讀 monitor.json(E-P2-1)。"""
     try:
         st, body = rmon.http_get_safe(cfg["host"], cfg["port"], "/healthz", timeout)
@@ -283,8 +488,10 @@ def healthz_local(port, timeout=2.0):
 def port_owner_pid(port, _af_inet=2, _tbl_owner_all=3, _listen=2):
     """port 的 TCP LISTEN 持有者 pid -- kernel 事實,蓋檔唯一 oracle(D8'')。
     GetExtendedTcpTable 唯讀列舉:零 connect、零 bind;查無/任何異常 -> None。
-    (時間窗启发式已被 round-2 面 F PoC 推翻:輸家 import 慢一點照樣 clobber,
+    (時間窗啟發式已被 round-2 面 F PoC 推翻:輸家 import 慢一點照樣 clobber,
     唯有埠主身分是零競態的;探針實證 owner==self 於自 bind 的 93xx 回真值。)"""
+    if not ON_NT:
+        return _port_owner_posix(port)
     try:
         class _Row(ctypes.Structure):
             _fields_ = [("state", ctypes.c_uint32), ("laddr", ctypes.c_uint32),
@@ -356,6 +563,344 @@ def _ask(prompt):
         return "n"
 
 
+# ---------------------------------------------------------------- 一鍵啟動精靈(DV-R28/F2)
+
+_EXAMPLE_NAME = "router.remote.example.json"
+_CFG_NAME = "router.json"
+
+
+def _probe_url(url, timeout=3.0):
+    """候選端點的唯讀 GET /v1/models 探活,回 (alive, note)(W2)。零 POST --
+    router 自家的 --probe 門會 POST /v1/messages(計費,且違反本殼「零 HTTP 寫入」
+    紅線),故精靈自開 GET-only 小門。任何 HTTP 回應都算「有東西在那兒說話」
+    (401/404 也是:驗證之門是活的);只有 refused/timeout/DNS 之類算連不上。
+    判讀只屬設定精靈 -- 生產探活規則留在 router.py,兩處不互相漂移。"""
+    try:
+        req = urllib.request.Request(url.rstrip("/") + "/v1/models", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return True, "HTTP %s" % resp.status
+    except urllib.error.HTTPError as exc:
+        return True, "HTTP %s" % exc.code
+    except urllib.error.URLError as exc:
+        r = exc.reason
+        if isinstance(r, socket.timeout):
+            return False, "timeout"
+        if isinstance(r, ConnectionRefusedError) or "refused" in str(r).lower():
+            return False, "refused"
+        return False, rmon.clean(str(r))[:60]
+    except (socket.timeout, OSError) as exc:
+        return False, rmon.clean(str(exc))[:60]
+    except (ValueError, http.client.HTTPException) as exc:
+        # L1b-1:畸形網址(urlsplit 放過、http.client 拒吃:非數字 port、控制字节、
+        # 壞 IPv6)整族收斂進聾類 -- 逐條列門的法律,下一條門就會漏(家風)。
+        return False, rmon.clean(str(exc))[:60]
+
+
+def _wizard_gate():
+    """精靈只屬「本機要起 router + 沒有 router.json + 真終端」三者的交集;
+    既有環境、非互動 stdin(管線/排程/CI)一律 False -- 行為位元級不變。"""
+    return (not os.path.exists(os.path.join(router_dir(), _CFG_NAME))) and _stdin_tty()
+
+
+def run_setup_wizard(emit=print):
+    """空白新環境的前置設定精靈(F2,主人指示:「設定與執行都在同一個入口」)。
+    唯一進入口 = go 的啟動分支,且只在「router.json 不存在 + 真終端」時觸發;
+    既有環境與管線 stdin 的行為位元級不變。
+    W0 亮出將動的路徑與範板;W1 逐行收 "NAME URL"(壞形印法重問,空行結束,
+    至少一個);W2 唯讀探活 -- 死盒不中止(Mac 只有一個端點活著是合法的一天),
+    全死才一次性勸告,答非 y 即離開且零寫入;W3 以 router.remote.example.json
+    之形為底寫 router.json(未問欄位原樣保留 -- 精靈 configure,不重新發明;
+    進行中檔冒出來 = 拒寫,既存一個字元不動);W4 逐盒金鑰門:以子程序起
+    router.py --config <剛寫的檔案> --set-key NAME(門要認新 id,設定必須先存在),
+    stdio 全部繼承 -- 隱藏輸入框開在門自己的地盤,本殼自始至終不碰金鑰位元組
+    (本殼從不呼叫標準庫的密碼輸入函式 = 結構鎖)。
+    rc 0 = 已寫好(呼叫方續走既有 start);rc 1 = 一個字元都沒寫就收工。"""
+    rdir = router_dir()
+    cfgj = os.path.join(rdir, _CFG_NAME)
+    keysj = os.path.join(rdir, "router.keys.json")
+    ex_path = os.path.join(rdir, _EXAMPLE_NAME)
+    emit("")
+    emit("=== Strata 首次設定精靈(設定 + 起機,同一個視窗完成)===")
+    emit("將寫入:%s(端點設定)" % cfgj)
+    emit("金鑰檔 %s 只由金鑰門(router.py --set-key)建立 -- 本殼不寫金鑰、不讀金鑰。" % keysj)
+    try:
+        with open(ex_path, "r", encoding="utf-8") as fh:
+            base_cfg = json.load(fh)
+        if not isinstance(base_cfg, dict):
+            raise ValueError("top level must be a JSON object")
+    except Exception as exc:
+        emit("找不到可用的 %s(%s) -- 精靈以它為模板、不憑空發明設定;請確認倉庫完整。"
+             "本次未寫入任何檔案。" % (ex_path, rmon.clean(str(exc))[:80]))
+        return 1
+    ex_bs = base_cfg.get("backends")
+    emit("")
+    emit("請逐行輸入端點,格式:NAME URL(每行一個);空行結束。")
+    if isinstance(ex_bs, list):
+        for b in ex_bs[:2]:
+            if isinstance(b, dict) and b.get("id") and b.get("url"):
+                emit("  範例既有盒(僅格式參考):%s %s" % (b["id"], b["url"]))
+    boxes = []                                          # [(name, url)] 順序即設定順序
+    while True:
+        try:
+            line = input("端點> ").strip()
+        except (EOFError, KeyboardInterrupt):           # 中斷=放棄,和 _ask 同一個家風
+            emit("(輸入中斷 -- 未寫入任何檔案。)")
+            return 1
+        if not line:
+            if boxes:
+                break
+            emit("至少要一個端點(空行結束是用在收進至少一個之後的)。")
+            continue
+        got, why = _validate_box_line(line, [n for n, _ in boxes])   # F5:判据抽成共用一把尺
+        if why:
+            emit("%s(%s) -- 請重輸入這一行。" % (why, line))
+            continue
+        boxes.append(got)
+    emit("")
+    emit("--- 探活(唯讀 GET /v1/models;零 POST,不驚動端點的生成面)---")
+    alive_n = 0
+    verdicts = {}
+    for name, url in boxes:
+        alive, note = _probe_url(url)
+        verdicts[name] = alive
+        if alive:
+            alive_n += 1
+        emit("盒 %s %s -- %s(%s)" % (name, url, "在線" if alive else "連不上", note))
+    if alive_n == 0:
+        emit("以上端點全部連不上(可能端點沒開、網路不通或位址打錯)。")
+        emit("還是要不管探活結果、繼續建立設定嗎?繼續之後每次請求都可能失敗;"
+             "想先處理端點就現在離開 -- 離開不寫任何檔。")
+        if _ask("(輸入 y 繼續;任何其他輸入=離開): ") != "y":
+            emit("(離開:未寫入任何檔案。)")
+            return 1
+    if os.path.exists(cfgj):                            # 拒寫守門:精靈不改寫既存設定
+        emit("發現 %s 已存在 -- 精靈不改寫既存設定(要調整請直接編輯它)。"
+             "本次未寫入任何檔案;既存的檔案一個字元都沒動。" % cfgj)
+        return 1
+    template = {}
+    if isinstance(ex_bs, list) and ex_bs and isinstance(ex_bs[0], dict):
+        template = copy.deepcopy(ex_bs[0])
+    out_cfg = copy.deepcopy(base_cfg)
+    out_cfg["backends"] = []
+    for name, url in boxes:
+        ent = copy.deepcopy(template)
+        ent["id"] = name
+        ent["url"] = url
+        ent.pop("backend_api_key", None)                # 金鑰只有一個門 -- --set-key
+        out_cfg["backends"].append(ent)
+    tmp = cfgj + ".tmp"                                 # 原子寫(write_pid 同款家風)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(out_cfg, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp, cfgj)
+    except OSError as exc:
+        emit("寫入 %s 失敗(%s) -- 未留下半成品。" % (cfgj, rmon.clean(str(exc))[:80]))
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return 1
+    emit("已寫入 %s(端點:%s)。" % (cfgj, ", ".join(n for n, _ in boxes)))
+    rpy = router_py()
+    if not os.path.exists(rpy):
+        emit("(找不到 %s -- 跳過金鑰門;之後可直接執行 router.py --set-key。)" % rpy)
+    else:
+        for name, url in boxes:
+            hint = "" if verdicts.get(name) else "(這個盒現在連不上,仍可先存金鑰)"
+            if _ask("盒 %s%s 要現在設金鑰嗎?輸入 y 會由 router 自己開隱藏輸入框"
+                    "(本殼不經手金鑰);任何其他輸入=跳過: " % (name, hint)) == "y":
+                p = subprocess.Popen([sys.executable, rpy, "--config", cfgj,
+                                      "--set-key", name], cwd=rdir)
+                rc2 = p.wait()
+                emit("金鑰門結束(rc=%d)%s" % (rc2, "" if rc2 == 0 else
+                     " -- 未儲存(門已說明原因);可稍後重試。"))
+    emit("設定完成。")
+    return 0
+
+
+def _validate_box_line(line, taken_names):
+    """「NAME URL」一行的唯一判据(F5:精靈與端點管理共用一把尺,不分叉)。
+    回 (None, why) 表不合格 -- why 就是給使用者看的那句話(家風:具名、印法)。
+    urlsplit 本體 raise 的畸形(http://[::1 一族)在門內收斂,絕不裸 traceback。"""
+    parts = line.split(None, 1)
+    if len(parts) != 2:
+        return None, "格式不符:一行要 NAME URL"
+    name, url = parts
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name):
+        return None, "格式不符:NAME 限英數字開頭,可含 . _ -"
+    if name in taken_names:
+        return None, "名稱重複:%s(一個盒一個名)" % name
+    try:
+        sp = urllib.parse.urlsplit(url)
+    except ValueError as exc:      # L1b-1:`http://[::1` 在 urlsplit 本體就 raise
+        return None, "格式不符:URL 無法解析(%s)" % rmon.clean(str(exc))[:60]
+    if sp.scheme not in ("http", "https") or not sp.netloc:
+        return None, "格式不符:URL 要以 http:// 或 https:// 開頭"
+    return (name, url), None
+
+
+def run_endpoint_admin(emit=print):
+    """[A] 端點管理(F5,主人令併入 1.2.0:「如何在既有遠端外新增新遠端」的門)。
+    只附加、只刪具名:寫前重讀比對(open 時位元組 != 現況即拒寫)、tmp+os.replace
+    原子、其餘 box 每一欄原樣不動(模板=第一個 backend 減 backend_api_key);
+    壞檔拒辦絕不修復(不憑空重組別人的設定);金鑰只過 router.py --set-key 子程序
+    (本殼結構性不經手);門絕不自動起停 router -- 重載生效是用家的 [K]→[S]。
+    EOF/Ctrl+C = 放棄,一個字元都不寫。"""
+    rdir = router_dir()
+    cfgj = os.path.join(rdir, _CFG_NAME)
+    emit("")
+    emit("=== Strata 端點管理(新增/刪除/設金鑰;目標目錄 %s)===" % rdir)
+    emit("金鑰檔只由金鑰門(router.py --set-key)建立 -- 本殼不寫金鑰、不讀金鑰。")
+    if not os.path.exists(cfgj):
+        emit("找不到 %s -- 端點從無到有一律走首次設定精靈:選單 [G](空白環境+真終端"
+             "會自動開)。本門只管理既有設定,不憑空新建。" % cfgj)
+        return 1
+    try:
+        with open(cfgj, "rb") as fh:
+            raw_at_open = fh.read()
+        cfg = json.loads(raw_at_open.decode("utf-8"))
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("backends"), list):
+            raise ValueError("backends 欄不存在或不是清單")
+    except Exception as exc:
+        emit("解析不了 %s(%s) -- 本門絕不修復、絕不改寫:請依錯誤訊息親修或還原備份。"
+             "檔案一個字元都沒動。" % (cfgj, rmon.clean(str(exc))[:100]))
+        return 1
+
+    def _ids():
+        return [b.get("id") for b in cfg["backends"] if isinstance(b, dict)]
+
+    def _reload_hint():
+        emit("設定更動要重載生效:回主選單 [K] 停止、[S] 啟動 -- 本門絕不自動起停 router。")
+
+    def _write():
+        """changed-detection + 原子寫:開門後檔案被別人動過 = 本門的視角已過期,拒寫。"""
+        try:
+            with open(cfgj, "rb") as fh:
+                now_b = fh.read()
+        except OSError as exc:
+            emit("重讀 %s 失敗(%s) -- 未寫入。" % (cfgj, rmon.clean(str(exc))[:80]))
+            return False
+        if now_b != raw_at_open:
+            emit("檔案在本次操作期間已被其他途徑改動 -- 本門拒寫(不覆蓋別人的手),一個字元都不動。"
+                 "請重新開啟 [A]。")
+            return False
+        tmp = cfgj + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh, indent=2, ensure_ascii=False)
+            os.replace(tmp, cfgj)
+        except OSError as exc:
+            emit("寫入 %s 失敗(%s) -- 未留下半成品。" % (cfgj, rmon.clean(str(exc))[:80]))
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return False
+        return True
+
+    emit("現存端點(順序即優先序):")
+    for i, b in enumerate(cfg["backends"]):
+        if isinstance(b, dict):
+            emit("  %d. %s %s" % (i + 1, b.get("id"), b.get("url")))
+    while True:
+        try:
+            c = input("操作> [a]新增 [d]刪除 [k]設金鑰 [q]離開: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            emit("(結束:一個字元都沒寫。)")
+            return 0
+        if c in ("q", "quit", "exit", ""):
+            return 0
+        if c == "a":
+            got = None      # F5-1(驗證面 P2):add 圈第一次輸入即 EOF 也得有綁定 --
+                            # 「未新增」必須是優雅的具名放棄,不是 UnboundLocalError
+            while True:
+                try:
+                    line = input("新端點 NAME URL(例:strata2 https://api.example.com/v1): ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    emit("(輸入中斷 -- 未新增。)")
+                    line = ""
+                    break
+                got, why = _validate_box_line(line, _ids())
+                if why:
+                    emit("%s(%s) -- 請重輸入,或答 q 回操作選單。" % (why, line))
+                    if line.strip().lower() == "q":
+                        got = None
+                        break
+                    continue
+                break
+            if not got:
+                continue
+            name, url = got
+            alive, note = _probe_url(url)
+            emit("探活:%s %s -- %s(%s)" % (name, url, "在線" if alive else "連不上", note))
+            if not alive:
+                if _ask("這個端點連不上(%s)。仍要加入 %s 嗎?輸入 y 加入(之後請求可能失敗);"
+                        "任何其他輸入=不加入: " % (note, name)) != "y":
+                    emit("(不加入:一個字元都沒寫。)")
+                    continue
+            template = {}
+            if cfg["backends"] and isinstance(cfg["backends"][0], dict):
+                template = copy.deepcopy(cfg["backends"][0])
+            ent = template
+            ent["id"] = name
+            ent["url"] = url
+            ent.pop("backend_api_key", None)            # 金鑰只有一個門 -- --set-key
+            cfg["backends"].append(ent)
+            if not _write():
+                return 1
+            emit("已新增端點 %s -> %s(其餘端點原樣不動)。" % (name, url))
+            _reload_hint()
+            rpy = router_py()
+            if os.path.exists(rpy) and _ask("盒 %s 要現在設金鑰嗎?輸入 y 會由 router 自己開"
+                                            "隱藏輸入框(本殼不經手金鑰);任何其他輸入=跳過: " % name) == "y":
+                p = subprocess.Popen([sys.executable, rpy, "--config", cfgj,
+                                      "--set-key", name], cwd=rdir)
+                rc2 = p.wait()
+                emit("金鑰門結束(rc=%d)%s" % (rc2, "" if rc2 == 0 else
+                     " -- 未儲存(門已說明原因);可稍後重試。"))
+        elif c == "d":
+            try:
+                name = input("要刪除的端點 NAME(只會刪這一個具名): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                emit("(輸入中斷 -- 未刪除。)")
+                continue
+            ids = _ids()
+            if name not in ids:
+                emit("查無端點 %s(現存:%s)-- 未刪除。" % (name, ", ".join(str(i) for i in ids)))
+                continue
+            if len(cfg["backends"]) <= 1:
+                emit("至少要留一個端點 -- router 全空就沒地方送請求;要整個換掉請直接編輯 %s。"
+                     "未刪除。" % cfgj)
+                continue
+            cfg["backends"] = [b for b in cfg["backends"]
+                               if not (isinstance(b, dict) and b.get("id") == name)]
+            if not _write():
+                return 1
+            emit("已刪除端點 %s(其餘端點原樣不動)。" % name)
+            _reload_hint()
+        elif c == "k":
+            try:
+                name = input("設金鑰的端點 NAME: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                emit("(輸入中斷。)")
+                continue
+            if name not in _ids():
+                emit("查無端點 %s -- 金鑰門只認設定裡真實存在的 id。" % name)
+                continue
+            rpy = router_py()
+            if not os.path.exists(rpy):
+                emit("(找不到 %s -- 請直接執行 router.py --config %s --set-key %s)"
+                     % (rpy, cfgj, name))
+                continue
+            p = subprocess.Popen([sys.executable, rpy, "--config", cfgj,
+                                  "--set-key", name], cwd=rdir)
+            rc2 = p.wait()
+            emit("金鑰門結束(rc=%d)%s" % (rc2, "" if rc2 == 0 else
+                 " -- 未儲存(門已說明原因)。"))
+        else:
+            emit("不認識的操作。q 離開。")
+
+
 def do_start_core(cfg, now, assume_yes=False, emit=print, tally=None):
     """[S]/值守共用的啟動核心(D8''/E-P2-1/F-P2-7):
     cfg = 呼叫方注入快照 -- 核心零重讀 monitor.json(值守凍幀期間藏不起 input());
@@ -395,7 +940,7 @@ def do_start_core(cfg, now, assume_yes=False, emit=print, tally=None):
                                                              # DEVNULL 是 int(-3)無 .close(),
                                                              # 故 close 只認 log 不認 logfh
     # 與手動啟動對齊(2026-11-04 切版前實測發現):router 的 --config 沒有預設值,
-    # 生产中是帶 --config router.json 跑的。殼起時若 router.py 旁有 router.json 就
+    # 生產中是帶 --config router.json 跑的。殼起時若 router.py 旁有 router.json 就
     # 帶上(只看存在,內容零讀取);金鑰檔會跟著 --config 同目錄規則,與現行一致。
     cmd = [sys.executable, router_py()]
     cfgj = os.path.join(router_dir(), "router.json")
@@ -404,7 +949,7 @@ def do_start_core(cfg, now, assume_yes=False, emit=print, tally=None):
     try:
         p = subprocess.Popen(cmd, cwd=router_dir(),
                              stdout=logfh, stderr=logfh, stdin=subprocess.DEVNULL,
-                             creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+                             **_popen_detach_kwargs())
     except OSError as exc:
         emit("起動失敗:%s" % exc)
         return _done(2, "failed")
@@ -457,6 +1002,8 @@ def do_start(assume_yes=False):
 
 
 def _taskkill(pid, force=False):
+    if not ON_NT:
+        return _taskkill_posix(pid, force)
     cmd = ["taskkill", "/PID", str(pid)] + (["/F"] if force else [])
     return subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
 
@@ -610,7 +1157,7 @@ class Watch:
                     if self._stable <= 0:
                         self.attempts, self._stable = 0, None
                 elif kind in ("refused", "timeout", "http", "decode"):
-                    self._stable = None                  # 「連續」的兑现(L2-A/P3-2):
+                    self._stable = None                  # 「連續」的湊齊法(L2-A/P3-2):
                 # dns/reset=凍結不計(與投票同口徑)    #   死拍歸零重攢,不準湊距離
             self._vote(kind, t)
             if not self._pending and self._streak >= WATCH_STREAK_MIN \
@@ -651,6 +1198,8 @@ def _lock_acquire(path):
     (E1「先寫後鎖鎖錯位」陷阱:紀律 seek(0)->lock->seek(1024)->write,AST 鎖測罩)。
     鎖區僅 1 byte:offset 1024 在鎖外,待機窗可直接讀「他窗值守 pid N」(探針 B)。
     close 即 OS 自動釋放(探針 C'),故無殭屍清理器。"""
+    if not ON_NT:
+        return _lock_acquire_posix(path)
     fd = None
     try:
         d = os.path.dirname(path)
@@ -672,6 +1221,8 @@ def _lock_acquire(path):
 
 
 def _lock_release(fd):
+    if not ON_NT:
+        return _lock_release_posix(fd)
     if fd is None:
         return
     try:
@@ -689,7 +1240,7 @@ def lock_owner_pid(path):
     """待機詞「他窗值守 pid N」:讀 offset 1024(鎖區外,探針 B 實測可讀);
     任何問題 -> None(footer 顯 'pid ?')。"""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_BINARY)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))   # O_BINARY 是 nt 獨有欄位(POSIX 孿生層 F1)
         try:
             os.lseek(fd, LOCK_META_OFF, os.SEEK_SET)
             blob = os.read(fd, 16)
@@ -917,6 +1468,8 @@ def do_stop(assume_yes=False):
 
 def py_procs():
     """[R]:列本機 python 進程與命令行。PowerShell 只讀。"""
+    if not ON_NT:
+        return _py_procs_posix()
     ps = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" | "
           "Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress")
     try:
@@ -993,6 +1546,7 @@ def check_cfg():
 MENU = """
   [G] 服務+面板(自動確認上線,同窗立刻看面板)
   [1] 狀態      [S] 啟動 router   [K] 停止 router
+  [A] 端點管理(新增/刪除/設金鑰;生效靠 [K]→[S])
   [3] 診斷 diagnose(去識別化)
   [R] python 進程樹            [C] 設定檢查(零內容讀取)
   [q] 離開(關窗不拖垮 router)"""
@@ -1016,6 +1570,12 @@ def run_console():
             elif not os.path.exists(router_py()):
                 print("找不到 %s -- 面板照掛;要這殼代管服務:%s" % (router_py(), _NO_ROUTER_HINT))
             else:
+                # 空白新環境(F2):本機要起 router 卻沒有 router.json,又在真終端裡 --
+                # 先在同窗把設定做完再走既有啟動;管線/排程 stdin 行為位元級不變。
+                if _wizard_gate():
+                    if run_setup_wizard() != 0:
+                        print("(設定未寫入 -- 本次不起 router;要重試再按 [G],面板要掛可按 [G] 後答離開)。")
+                        return 0
                 do_start()                        # 本機目標:自動起+等上線(自己會報進度)
     except KeyboardInterrupt:                     # 等上線 20s 期間 Ctrl+C 不許裸 traceback(R3-P3-5)
         print("\n(啟動等待被中斷 -- 服務未受影響;可選單 [G]/[S] 重試。)")
@@ -1075,6 +1635,8 @@ def menu():
                     do_stop()
                 elif c == "g":
                     run_console()
+                elif c == "a":
+                    run_endpoint_admin()
                 elif c == "3":
                     _run_rmon(["diagnose"])
                 elif c == "2":

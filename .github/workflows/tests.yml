@@ -35,7 +35,7 @@ jobs:
         with: { python-version: "${{ matrix.python }}" }
       - working-directory: router
         run: python smoke_test.py
-  monitor-tests:                     # Windows-only by code reality (OSB/P1-2)
+  monitor-tests:                     # Windows leg of the suite (watchdog-era proven); the macOS twin below
     needs: gate-and-all
     strategy:
       fail-fast: false
@@ -47,6 +47,26 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with: { python-version: "${{ matrix.python }}" }
+      - working-directory: monitor
+        run: python tests_rmon.py
+  router-smoke-macos:                # F1: real Apple hardware -- the smoke suite must run on macOS too
+    needs: gate-and-all
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.13" }   # macOS floor 3.9+: arm64 runners carry no 3.8 (DV-R28 charter)
+      - working-directory: router
+        run: python smoke_test.py
+  monitor-tests-macos:               # F1: TestPosixOracles EXECUTE here (skipIf nt locally) -- the only live proof of the posix twin layer
+    needs: gate-and-all
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.13" }
       - working-directory: monitor
         run: python tests_rmon.py
   linux-read-leg:                    # ubuntu leg: gate only, until smoke is proven on Linux/WSL once

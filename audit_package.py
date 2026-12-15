@@ -51,6 +51,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # packaging is "did this line change, and only this line".
 EXPECTED_TRACKED = {
     "!-start.bat",          # root unified entry (v0.2.0, owner-mandated; delegates to monitor/launch.py go)
+    "start.command",        # its POSIX twin (F1: macOS/Linux double-click; ASCII+LF, exec bit in the index like update.sh)
     ".gitattributes",
     ".gitignore",
     "README.md",

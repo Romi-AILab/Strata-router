@@ -111,7 +111,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 ROUTER_STARTED = int(time.time())   # process start epoch (stats started_at/uptime_s)
 LOG = logging.getLogger("strata-router")
 
@@ -270,6 +270,9 @@ class Backend:
 
         self.lock = threading.Lock()
         self.inflight = 0
+        # DV-R30 階段鐘:本盒 inflight 由 0 轉非零的那一瞬間蓋戳(end 歸零不蓋),
+        # 导出口只發「現在 - 蓋戳」-- 盒不合作的階段(prefill)也有 router 自家的帳。
+        self.busy_since = None
         self.connect_failures = 0
         self.state = HEALTHY
         self.down_until = 0.0
@@ -298,6 +301,27 @@ class Backend:
         # sampling, so none of the self-polling bias a monitor's own sampling has.
         # Bounded; appended/trimmed under self.lock at the completion tick.
         self.recent_ttfb = []
+
+        # live leg (DV-R28/F3, re-anchored F4 by the owner's ruling):
+        # forwarded-stream accounting that MOVES per chunk. bytes_out keeps
+        # its stream-end meaning untouched. The poller's heartbeat converts
+        # the per-window delta into a PLAIN byte rate -- live_bytes_s.
+        # The old live_tok_s (bytes/4) is ABOLISHED: on Claude-shaped SSE
+        # every event is a 100-250 B JSON envelope around 1-2 tokens plus
+        # \uXXXX escapes, so bytes/4 overstated decode speed ~61x in
+        # production (panel 1603.1 vs box-reported 26.2). Token truth is the
+        # box's own reported tok_s; the relay speaks bytes and says so.
+        # Same freshness law as _score_locked: silence past
+        # max(3*status_interval, 5s) turns the number OFF (None), never a
+        # frozen claim about now. The chunk clock is born at the sentinel: a
+        # newborn box is BLIND, never a 0.0 a fresh machine could bill as a
+        # stream that started (DV-fix25's law, applied one field over).
+        self.live_bytes_total = 0
+        self.live_chunk_t = _CLOCK_NEVER
+        self.live_bytes_s = None
+        self._live_prev_total = 0
+        self._live_prev_t = time.monotonic()
+        self._live_base = float(self.cfg.get("status_interval") or 1.0)
 
         # smart-placement scaffold (design v4.1): every consumer flag defaults
         # OFF, and this state is written ONLY by note_completion /
@@ -393,6 +417,8 @@ class Backend:
                 if self.trial_open or time.monotonic() < self.down_until:
                     return False
                 self.trial_open = True          # half-open: exactly one trial
+            if self.inflight == 0:
+                self.busy_since = time.monotonic()
             self.inflight += 1
             self.stats["requests"] += 1
             return True
@@ -410,6 +436,8 @@ class Backend:
                 return False
             if not self._accepts_locked(time.monotonic()):
                 return False
+            if self.inflight == 0:
+                self.busy_since = time.monotonic()
             self.inflight += 1
             self.stats["requests"] += 1
             return True
@@ -460,6 +488,8 @@ class Backend:
                 if self.trial_open or time.monotonic() < self.down_until:
                     return False
                 self.trial_open = True
+            if self.inflight == 0:
+                self.busy_since = time.monotonic()
             self.inflight += 1
             self.stats["requests"] += 1
             return True
@@ -497,6 +527,11 @@ class Backend:
                 "url": ("https" if self.https else "http") + "://" + self.host + ":" + str(self.port) + self.prefix,
                 "state": self.state,
                 "inflight": self.inflight,
+                # DV-R30:in-flight 階段齡(秒,0.1 粒度);空盒=None(不是 0 --
+                # 0 是「剛開始」,None 是「沒有現在可說」)。rmon 側負值=僞像→None。
+                "cur_req_age_s": (round(time.monotonic() - self.busy_since, 1)
+                                  if (self.inflight > 0 and self.busy_since is not None)
+                                  else None),
                 "connect_failures": self.connect_failures,
                 "down_remaining_s": max(0.0, round(self.down_until - time.monotonic(), 1)),
                 "half_open_trial": self.trial_open,
@@ -541,8 +576,38 @@ class Backend:
                                    else "today"),
                 "inflation": (round(self.sm["t_bar_window"] / self.sm["t_bar_used"], 3)
                               if self.sm["t_bar_window"] and self.sm["t_bar_used"] else None),
+                # live leg (DV-R28/F3, F4 caliber): additive, ALWAYS present
+                # (the cap_slots doctrine -- a monitor's parser never sees a
+                # field appear only after some flag flips). live_bytes moves
+                # per forwarded chunk; live_bytes_s is the poller-window
+                # PLAIN byte rate (bytes/s), None when nothing is generating
+                # or the feed went blind mid-stream. There is no live tok/s:
+                # decode-token truth belongs to the box's reported tok_s,
+                # and the relay's bytes/4 measured a 61x overstatement on
+                # real SSE traffic before the owner abolished it.
+                "live_bytes": self.live_bytes_total,
+                "live_bytes_s": self.live_bytes_s,
                 "stats": dict(self.stats),
             }
+
+    def _live_tick_locked(self, now):
+        """Convert the live forwarded-byte window into the number a judge
+        reads MID-stream (DV-R28/F3, F4 caliber): a PLAIN d(bytes)/dt byte
+        rate over the poller window -- no /4, no token claim. Token truth is
+        the box's own reported tok_s; a relay that never parses the stream
+        speaks bytes and labels them as bytes. Under the same freshness
+        doctrine _score_locked uses. Blind first: the value is set to None
+        before it is computed, so even a crash below leaves no frozen number
+        standing. A chunk-silent window while still fresh reads an honest
+        0.0 -- a pause between chunks is not blindness. Caller holds
+        self.lock (the poller's heartbeat)."""
+        d = self.live_bytes_total - self._live_prev_total
+        self._live_prev_total = self.live_bytes_total
+        dt = now - self._live_prev_t
+        self._live_prev_t = now
+        self.live_bytes_s = None
+        if dt > 0.0 and (now - self.live_chunk_t) <= max(3.0 * self._live_base, 5.0):
+            self.live_bytes_s = round(d / dt, 1)
 
     def _score_locked(self):
         """Single source of truth for "how loaded is this box" (caller holds
@@ -1981,10 +2046,25 @@ def walk_ints(node, path, out, depth=0):
 
 def _pick_box_extras(obj, out):
     """v1.2.14 presence-gated extras: the box's OWN published numbers ride along
-    when it publishes them (Strata /v1/status carries last_timings/uptime/gpu;
-    /metrics carries the live instant rate). None means the box does not publish
-    it -- never a fabricated zero. Extras must never sink the serving/queued
-    verdict, so every access is guarded and the whole pick is best-effort."""
+    when it publishes them. DV-R29/F6 named the two tok/s SLOTS apart: a box
+    measures its speed on two time scales, and one slot fed by both is how an
+    average learned to impersonate NOW (owner ground truth 2026-12-12 -- the
+    panel's busy number was the LAST request's mean, not the box's live rate):
+      decode_tok_s  <- last_timings.predicted_per_second (/v1/status): measured
+                       speed of the box's LAST FINISHED request -- a residual.
+      tok_s_now     <- live.tok_s (/metrics): the box's own per-second instant
+                       decode rate -- the only number that may speak as NOW.
+    Each scale owns exactly one slot; neither overwrites the other, in any key
+    order. None/absent means the box does not publish it -- never a fabricated
+    zero. Extras must never sink the serving/queued verdict, so every access is
+    guarded and the whole pick is best-effort."""
+    # L2/P4: a negative serving/queued is the SAME lying-sample family as the
+    # non-finite one (R4-B/F1): physical load is >= 0, and a truthy -5 believed
+    # busy also BUYS every probe. The whole sample dies here, on every JSON exit.
+    for _k40 in ("serving", "queued"):
+        _v40 = out.get(_k40)
+        if isinstance(_v40, (int, float)) and not isinstance(_v40, bool) and _v40 < 0:
+            return None
     try:
         if not isinstance(obj, dict):
             return out
@@ -1994,10 +2074,12 @@ def _pick_box_extras(obj, out):
             if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
                 out["decode_tok_s"] = round(float(v), 1)
         live = obj.get("live")
-        if isinstance(live, dict):            # /metrics shape: instant rate instead
+        if isinstance(live, dict):            # /metrics shape: the instant rate
             v = live.get("tok_s")
             if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                out.setdefault("decode_tok_s", round(float(v), 1))
+                out["tok_s_now"] = round(float(v), 1)   # F6: its OWN slot -- the old
+                # setdefault contest onto decode_tok_s is banned by lock (smoke
+                # F6/D6): two scales, two names, no promotion either direction
         up = obj.get("uptime_s")
         if isinstance(up, int) and not isinstance(up, bool) and up >= 0:
             out["box_uptime_s"] = up
@@ -2079,6 +2161,11 @@ def _parse_prometheus(payload):
             out["queued"] = val
         elif _SERVING_KEYS.search(name) and out["serving"] is None:
             out["serving"] = val
+    # the prometheus exit is the JSON exits' twin, not a side door (L2/P4):
+    for _k41 in ("serving", "queued"):
+        _v41 = out[_k41]
+        if isinstance(_v41, (int, float)) and not isinstance(_v41, bool) and _v41 < 0:
+            return None
     return out if out["serving"] is not None or out["queued"] is not None else None
 
 
@@ -2156,6 +2243,24 @@ class StatusPoller(threading.Thread):
                 except Exception as exc:
                     with be.lock:
                         be.status_error = "poller: " + repr(exc)
+                # the live leg's heartbeat (DV-R28/F3, F4 caliber): converts
+                # the per-chunk forwarded-byte deltas into live_bytes_s. Its
+                # OWN try, F2's law -- an escaping exception here would kill
+                # the poller thread and blind EVERY box through one number.
+                try:
+                    with be.lock:
+                        be._live_tick_locked(time.monotonic())
+                except Exception as exc:
+                    with be.lock:
+                        be.status_error = "live tick: " + repr(exc)
+                    _due37 = False
+                    with self.pool.lock:
+                        _due37 = (time.monotonic() - self.pool._swallow_warn_at) >= 60.0
+                        if _due37:
+                            self.pool._swallow_warn_at = time.monotonic()
+                    if _due37:
+                        LOG.warning("live tick failed for %s -- poller survives",
+                                    be.id, exc_info=True)
                 if self.pool.smart_any:
                     # the scaffold's ONLY heartbeat (S-2): it ticks whether or
                     # not this poll got a fresh sample -- staleness is a verdict.
@@ -2212,7 +2317,8 @@ class StatusPoller(threading.Thread):
             self.stop_evt.wait(max(0.2, float(self.cfg.get("status_interval") or 1.0)))
 
     def _poll(self, be):
-        for sub in (self.cfg.get("status_paths") or ["/v1/status", "/metrics"]):
+        _paths38 = self.cfg.get("status_paths") or ["/v1/status", "/metrics"]
+        for _i38, sub in enumerate(_paths38):
             code, body = self._get(be, sub)
             if code is None:
                 # connection-level failure seen out of band: a real health signal
@@ -2278,6 +2384,38 @@ class StatusPoller(threading.Thread):
                                 if (be.state == HEALTHY and be._accepts_locked(be.status_ts)
                                     and total <= be.inflight + debt and be.inflight == 0)
                                 else 0)
+                    # DV-R29/F6 supplement hop: a box may publish its per-second
+                    # rate on a status path the primary did NOT win on (/v1/status
+                    # carries last request's mean; /metrics carries live.tok_s).
+                    # When the primary says the box is BUSY but its own payload
+                    # has no instant rate, pay one best-effort probe of EACH
+                    # status path NOT YET TRIED this tick (one that already
+                    # answered -- 200, 404 or timeout -- is a closed case: the
+                    # dead first path must not become the hop's second victim
+                    # every busy tick, L2/F2-1; the hop now pays no more traffic
+                    # than the rejected full-concurrent model. Default two-path
+                    # config: exactly ONE -- locks "F6/D2 arity" + "no-reprobe")
+                    # and land
+                    # tok_s_now in its OWN slot -- serving,
+                    # queued, health and status_source belong to the primary and
+                    # are NOT touched (this fills a slot, it is not a verdict). An
+                    # IDLE box pays ZERO extra probes: a per-second rate has no
+                    # screen meaning while nothing generates (charter 4-D2 cost
+                    # law). A failed or lying supplement leaves the slot ABSENT
+                    # (rmon's blind sentence catches it), books no connect-failure
+                    # debt, and obeys the SAME finite law as the primary sample
+                    # (R4-B/F1) -- an extra hop is no door for an infinite "rate".
+                    if (parsed.get("serving") and "tok_s_now" not in parsed):
+                        for _p38 in _paths38[_i38 + 1:]:
+                            _c38, _b38 = self._get(be, _p38)
+                            if _c38 != 200 or not _b38:
+                                continue          # blind, not dead -- slot stays absent
+                            _v38 = (parse_status(_b38) or {}).get("tok_s_now")
+                            if isinstance(_v38, (int, float)) and not isinstance(_v38, bool) \
+                                    and math.isfinite(_v38) and _v38 > 0:
+                                with be.lock:
+                                    be.reported["tok_s_now"] = _v38
+                                break             # the first honest instant rate wins
                     return
                 with be.lock:
                     be.status_error = sub + ": 200 but no load field recognised"
@@ -3829,6 +3967,15 @@ class Handler(BaseHTTPRequestHandler):
                                         # zeros HEAD at runtime; a law must
                                         # not depend on the client library)
                 total += len(chunk)
+                # the live leg (DV-R28/F3): forwarded bytes are booked PER
+                # CHUNK, behind the same drop_body gate -- the caliber is
+                # strictly what the caller received, matching bytes_out's
+                # law ("booked bytes_out is strictly forwarded bytes");
+                # the poller's heartbeat turns these deltas into a plain
+                # byte rate (live_bytes_s), never a tok/s claim (F4).
+                with backend.lock:
+                    backend.live_bytes_total += len(chunk)
+                    backend.live_chunk_t = time.monotonic()
                 if chunk_out:
                     self.wfile.write(b"%X\r\n" % len(chunk))
                     self.wfile.write(chunk)

@@ -5,6 +5,216 @@ internal review ROUND and `DV-fixNN` names the commit that lands that
 round's harvest -- neither is ever a release version, and rehearsals of a
 release never get a tag.
 
+## v1.2.0 -- 2026-12-15
+
+Five things a user can feel. The router now runs on macOS -- including a
+Mac with no local compute, where every call goes out over ports to your
+remote endpoints and the router splits them smartly from the first
+request. Setup and running are ONE entry: a blank clone, answered in a
+few questions, is a running router. When one endpoint dies, its lanes
+move -- a conversation in flight is served by a live box, not a 502.
+And the dashboard learned to tell measurement from guesswork: the only
+tokens-per-second on screen that claims to be current, while a box
+generates, is that box's own per-SECOND rate it reports about itself (a
+per-request average never poses as current -- it survives only labeled as
+an average), every
+other number says plainly what it counts (forwarded bytes stay labeled
+bytes), nothing stale is allowed to pose as current, and the panel was
+redesigned so every line on it justifies its place; it also
+stopped shrugging -- when the router can know, the panel says, and its
+quantitative chart stays on screen -- which is what an
+external judge (e.g. the `converged` review program reading `/stats`)
+needs. No config migration: drop-in from v1.1.0.
+
+- macOS, for real hardware. `start.command` (double-click) is the same
+  one-key wizard as Windows' `!-start.bat`: first run asks, later runs
+  go straight up. The launcher's process census is POSIX (ps-based),
+  the wizard's URL validation refuses malformed shapes with an honest
+  sentence and a re-ask instead of a traceback, and CI runs both suites
+  on macOS runners on every push that clears the gate -- the legs that
+  certify Apple silicon are executed, not promised. Floor: Python 3.9+
+  on macOS (no official 3.8 ever shipped for Apple silicon -- stated,
+  not faked); Windows keeps its 3.8 floor, CI-tested.
+- One entry does everything. Blank environment: the wizard asks for
+  your endpoints (each probed before it is accepted), writes a complete
+  key-free `router.json`, and starts the router; keys enter only through
+  one door (`--set-key`, hidden typing, never echoed, never stored where
+  the wizard looks). Aborting before the write changes no file; aborting
+  after leaves a complete key-free config, never a half-written one.
+- Endpoint death moves your lanes. Affinity is two-level (conversation
+  scope + a lane from the stable prompt prefix, so one session's
+  parallel subagents don't pile onto one box while a second idles); a
+  lane whose home box went DOWN migrates to a live peer and stays
+  sticky there -- no ping-pong back to a recovering box, no new lane
+  queued behind a dead one, and even an operator pin to a dead box
+  degrades to live placement instead of forcing an error. The last
+  resort (every box cooling) forwards anyway and says so by name.
+- Endpoint management without editing files by hand. The launcher menu
+  gained `[A]`: add a named endpoint (same NAME/URL yardstick as the
+  wizard, live probe before accepting, dead boxes need an explicit
+  yes), delete one by name (never the last one), and open the key door
+  for any listed id. Every write appends or removes exactly the named
+  entry -- all other endpoints stay byte-identical (template copied,
+  keys never touched: they enter only through `router.py --set-key`);
+  a corrupt config is refused, never "repaired"; if the file changed
+  under the tool mid-operation, the write is refused outright; EOF
+  means not one byte was written. The tool never starts or stops the
+  running router -- making changes live is your `[K]` then `[S]`.
+- The dashboard re-earned its pixels. Every displayed datum now feeds a
+  decision; the two internal telemetry rows (GPU %, box uptime) moved
+  behind a visible `rmon.py live -v` door, with keep-out locks so the
+  lean default panel stays lean. The tokens/sec question got the honest
+  answer in two steps (rmon v0.5.0; re-anchored by DV-R29/F6 before this
+  release landed): while a box generates, the only tok/s on screen
+  claiming to be current is the per-SECOND rate the box reports about
+  itself (`tok_s_now`, its
+  `/metrics` instant rate relayed untouched); the box's own per-request
+  average (`decode_tok_s` -- the measured speed of the LAST finished
+  request) never poses as current and survives only labeled as an
+  average. The relay's forwarded bytes
+  are shown as what they are -- a PLAIN byte rate (`live_bytes_s`,
+  per-chunk accounting, d/dt) -- and a busy box that reports no
+  per-second rate right now does not shrug. A recent-enough sample
+of that same per-second rate carries on WITH ITS AGE spoken
+(`生成 40 tok/s(盒實測,取樣 4.0s前)`); past that, the row speaks the
+stage it is in -- `生成中(本輪已跑 12.3s)`, the router's own clock on the
+busy stretch -- one clock per box, stamped when it stops being empty and
+reset only when it empties again; overlapping requests share the stretch --
+with the finished-request average beside it only as
+a named average (`上一單均值 N tok/s(盒實測)`). A headline that cannot
+sum any per-second rate speaks its one measurement bare:
+`生成中 轉發 2.9 KB/s`.
+  The earlier live estimate
+  (wire bytes ÷ 4, shown as tok/s) was retired by owner acceptance
+  after production measured a ~61x overstatement on Claude-shaped SSE
+  (panel 1603 vs box 26.2: every SSE event wraps 1-2 tokens in a
+  100-250 B JSON envelope); the field name itself is banned by shape
+  at the export surface so the caliber cannot walk back in by accident,
+  and the byte-rate band lock proves the two channels measure different
+  units. The router side pays nothing it does not need for that instant
+  value: a busy box whose primary status endpoint already carries it
+  costs zero extra probes; a busy box whose primary does not gets one
+  best-effort probe of EACH status path not yet tried this tick (one
+  that already answered -- 200, 404 or timeout -- is a closed case:
+  re-probing the dead first path every busy tick was this hop's own
+  second victim, and the hop now pays no more traffic than the
+  full-concurrent model the round rejected -- the arity and no-reprobe
+  locks pin the budget) -- each hop fills
+  only the rate slot, can never fail a healthy box, and a refusal there
+  reads as honest blindness, not DOWN; an idle box never pays. A NOW
+  claim on any line needs a sample the panel is entitled to believe: a
+  box counts as generating while its last report rides a NON-NEGATIVE
+  age inside the HOLD window max(6x status_interval, 15s) and the
+  router has not called it down; inside the freshness window
+  max(3x status_interval, 5s) it may claim NOW (`(盒實測·秒級)`), past
+  that the same number keeps its place ON SCREEN WITH ITS AGE
+  (`最舊取樣 X.Xs前`), and only past the HOLD window -- a truly frozen
+  last sample (dead box, dead polling) -- does the box fall to
+  busy/idle unknown beside its honest state. The idle headline prints no
+  number (a still-labeled average may live on a row); busy-but-unknown
+  says so. Freshness is
+  unchanged law: silence goes `null` on schedule (a fresh-frozen number
+  is a lie about now), and a newborn box says `null`, not a `0.0`
+  dressed as measurement. The panel itself was redefined around an
+  existence table (every line justifies its place): `schema@`, p95 and
+  self-reported load totals moved to `-v`; the ledger row stays silent
+  while green or in motion and speaks whenever the books are
+  untrustworthy; two recovered views -- a 40-tick rate-trend
+sparkline (a resident dedicated line since DV-R30) and named
+failover/recovery/migration event lines.
+- The panel stopped shrugging and its chart stayed on (DV-R30, the
+  owner watching the live panel). Labels in the 「速率問不到/不知道」
+  family have no business appearing while the information is
+  obtainable: the working stages differ (prefill, decode), every stage
+  has an honest thing to say, and only a real fault earns an "I don't
+  know" -- and the compute column's bar chart must be resident, not
+  flickering in and out. The law landed as a three-tier NOW: fresh
+  per-second value as before; a just-stale per-second sample continues
+  to show its number with its age (the boxes' live.tok_s supply is
+  bursty -- a 4-minute production sample: 21 of 136 decode ticks and
+  71 of 80 prefill-phase ticks carried no value at the read instant --
+  and a number blinking out for one tick while nothing is wrong is a
+  lie in the other direction, the flicker the owner saw); and a busy
+  box with no displayable rate speaks its STAGE -- 「本輪已跑 X.Xs」
+  rides a new `/stats` field (`cur_req_age_s`, stamped at the box's
+  0->nonzero inflight edge, `null` once the box is empty: the router's
+  own account, no box cooperation required). The exit-word family
+  (問不到/不知道/未報) is banned from the normal path -- router
+  reachable, box not down, requests in flight -- by a behavioral
+  master-gate lock, and survives only for true faults: down boxes,
+  unreachable status endpoints, all-stale fleets. The trend ring now
+  appends EVERY tick (busy known or held = the value, idle = 0, unknown
+  = a dot) and the sparkline is a resident line: F4's "idle ticks
+  never enter the ring" rule is hereby abolished -- a named law change,
+  and a one-point ring shows a neutral dot instead of a self-scaled
+  bar. The sweep retired the 「未報」 parenthetical from the byte-rate
+  fallback too (the unit labels itself; a failure tone has no place
+  where nothing failed).
+- The locks (667 -> 699 router checks; monitor suite 247 -> 301). S36
+  pins the eleven affinity/failover laws in-process (lane keying, the
+  weight arithmetic that makes steering not luck, migrate/sticky/
+  avoid/degrade/last-resort); S37's rows test the live leg -- the
+  mid-stream row that could not exist before this feature, the freshness
+  decay, the dispatch-gate contract re-checked on the post-change
+  `/stats` surface, and the F4 ground-truth pair: a wire-band lock on
+  the byte rate that the old ÷4 number mathematically cannot hit, and
+  a bytes-per-token ratio lock that proves relayed token truth and
+  forwarded bytes are different units. The monitor suite adds
+  the wizard battery (scripted blank-env runs, hostile URL shapes,
+  abort semantics), the [A] endpoint-admin battery (append-only
+  semantics, refuse-last, corrupt-never-repair, mid-flight change
+  refusal, named EOF abandons, key-door argv), the panel-V2 existence locks (the only
+  tok/s is the box's; banned calibers cannot return; ledger speaks
+  exactly when untrustworthy), and macOS-portability locks that
+  execute on the macOS CI legs (six honest skips on Windows until then).
+  The F6 locks ride both suites: one payload's two scales stay in two
+  slots and the busy-only extra probe fills only the per-second slot
+  (a refusal there is blind, not dead, and it never re-prices health),
+  while the panel may show ONLY the box's own per-second rate as current
+  -- every average on screen must wear its label. The L1 harvest of that
+  ruling rides the same locks: frozen-sample freshness (a stale or
+  router-called-down box never enters "generating", never joins the
+  headline sum, and an unknown box cancels an idle claim), the per-extra
+  -path probe budget with tick-local no-reprobe (arity + no-reprobe locks),
+  reader-side sign and finite doors (a negative load number rejects the
+  whole sample; non-finite picks never reach print), the single-tick
+  estimate leg riding the same freshness gate, and down-vs-idle symmetry,
+  a fleet-blind headline that speaks for
+  ALL generating boxes, and diagnose event-log ids passing through the
+  same box-A anonymizer as box rows -- the paste-ready artifact keeps no
+  real ids at all.
+  DV-R30's law rides its own locks: `F7/A` pins the stage clock on
+  the wire (>0 while in flight, growing across polls, `null` once the
+  box empties -- negative shapes die at the reader), and the monitor's
+  `TestRateContinuityLaw` holds twenty rows: the hold layer carries
+  the instant WITH its spoken age and expires on schedule -- and
+  survives BOTH persistence doors (a real cache_save/cache_load round
+  trip and the replay _tick_prev carry; the blind behavior face found
+  the layer alive in unit memory yet dead at the persistence boundary,
+  which is exactly why the suite now walks the real doors), the master
+  gate sweeps every normal phase for the banned exit words, the ring
+  appends on idle ticks, the trend line renders in EVERY phase, a
+  negative stage age is never believed, a lone positive ring point
+  stays a neutral dot (no self-scaled bar), the headline byte claim
+  sums generating boxes only, an un-timed sample never stamps `0.0s`,
+  the courtesy gate speaks waiting-not-failure, and -- the
+  anti-blanket-sweep row -- an all-stale fleet still speaks its fault
+  sentence. The red team's harvest landed with locks of its own:
+  a box whose `serving` field is missing but whose `inflight` (the
+  router's own positive evidence) is above zero is generating -- the
+  「unknown busy/idle」 that once shared a screen with 「N requests in
+  flight」 contradicted this file's own promise, and the fix made code
+  meet the published law rather than shrinking the law (option 乙,
+  owner-law first); a per-box type gate at `cache_load` treats
+  hand-edited or stale-shape carried fields as no-previous-tick (the
+  R3-P2-1 doctrine applied one layer deeper -- a poison string reached
+  the arithmetic and died, a poison `true` rendered a forged 「1 tok/s
+  (measured)」); the carry chain guards its reader too; the fixture's
+  previous-tick shape must equal the production persistence
+  enumeration (the P1 blind spot's seed, deleted); the README gate row
+  is locked word-for-word against the code's sentence; and the
+  waiting-gate renders in the watch-yellow family, not gray.
+
 ## v1.1.0 -- 2026-11-29
 
 One new capability: keep your clone current with one click.

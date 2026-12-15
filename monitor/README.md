@@ -1,8 +1,9 @@
-# Strata Monitor(rmon v0.3.0)
+# Strata Monitor(rmon v0.5.0)
 
-> (English: **Windows** terminal live panel + windowed watchdog for Strata-router.
-> Quick start: copy this folder anywhere, `copy monitor.json.example monitor.json`,
-> fill `host`/`port`, double-click `!-start.bat`. Full spec below; tests: `python tests_rmon.py`.)
+> (English: **Windows & macOS/Linux** terminal live panel + windowed watchdog for Strata-router.
+> Quick start: copy this folder anywhere, `copy monitor.json.example monitor.json`
+> (`cp` on POSIX), fill `host`/`port`, double-click `!-start.bat` (Windows) or the
+> repo-root `start.command` (macOS/Linux). Full spec below; tests: `python tests_rmon.py`.)
 
 Strata router 的**一條龍終端**:雙擊啟動 → 服務自動上線 → **同一個視窗**即時顯示
 遠端閒不閒置、算力夠不夠、兩台混合每秒實際吐多少 token。體驗基準是 cc-switch /
@@ -12,20 +13,31 @@ Strata 原生監控:**即時、無打擾、全在 terminal**;也不開網頁(v0.
 它仍然**不是告警哨兵**:沒有通知、沒有背景常駐,承諾只到「窗開期間」為止——
 邊界逐條寫在下面的〈窗開值守〉,選單停留**不守**、遠端目標**永不守**。
 
-搭配 [Strata-router](https://github.com/Romi-AILab/Strata-router) v1.2.17 使用
-(舊版 router 也能看——v1.2.13 缺的欄位會誠實標註口徑,不會假裝有)。
+搭配同一倉的 `router/`([Strata-router](https://github.com/Romi-AILab/Strata-router))
+使用(較舊的 router 缺欄時會誠實標註口徑,不會假裝有)。
 
 ## 快速開始(朋友版)
 
-1. 需要 Python 3.8+(純 stdlib,無任何第三方套件、無監聽 port)。
+1. 需要 Python 3.8+(Windows;macOS **3.9+**——CI 的 arm64 runner 沒有 3.8,
+    實測線由 3.13 的 macOS leg 扛;Linux 同 Windows 之 3.8 地板,惟 CI 未燒
+    Linux 3.8 leg)、純 stdlib,無任何第三方套件、無監聽 port。
 2. 把這個資料夾整個複製到你電腦任何位置。
 3. 複製 `monitor.json.example` 為 `monitor.json`,填 router 的 `host` 與 `port`
    (跨機用 Tailscale IP;你的機器只要看得到 router 的 HTTP 口就夠,**不需要**任何金鑰)。
    `mode` 欄是文檔性標記(記「這台是誰的機器」),無行為差異。
-4. 雙擊 `!-start.bat`:本機目標會**自動起 router(若沒跑)並立刻同窗顯示 live 面板**,
+4. 雙擊 `!-start.bat`(macOS/Linux:雙擊 **repo 根目錄** `start.command`,拒開就先
+   `chmod +x start.command` 一次;或 `./start.command`):本機目標會**自動起 router(若沒跑)並立刻同窗顯示 live 面板**,
    同時武裝**窗開值守**(stderr 會宣告一行「窗開值守已武裝:只守 …」——那就是承諾
    生效的地方,見〈窗開值守〉);遠端目標只掛面板。`q` 回操作選單;`[K]` 停服務;
    關窗不拖垮服務(detached)。
+   **空白新環境**(找得到 `router.py` 但還沒有 `router.json`):第一次的 `go` 會在同窗
+   先走**一鍵設定精靈**——逐行輸入端點(`NAME URL`)、唯讀探活(死盒不中止,全死才一次
+   性勸告)、以 `router.remote.example.json` 為模板寫出 `router.json`,再逐盒交給金鑰門
+   (`router.py --set-key`,隱藏輸入框開在門自己的地盤;本殼不經手、也不讀金鑰位元組)。
+   寫入之前的任何一步離開或拒寫 = 一個字元都不寫;寫入之後中止,留下的是一份
+   完整、零金鑰的設定(金鑰只有一個門 `--set-key`)。設定完成即續走既有啟動與
+   面板流程。既有
+   `router.json` 的環境與管線/CI 行為完全不變。
    管線/排程/CI 等**非互動環境**下,`go` 不會掛常駐面板(那會永不結束)——自動改印
    單拍後進選單,選單遇 EOF 自行退出,任何腳本環境都不會在這裡掛死。
    (選單不是值守;非互動單拍也**不武裝**——沒有掛著的面板,就沒有守窗人。)
@@ -35,11 +47,11 @@ Strata 原生監控:**即時、無打擾、全在 terminal**;也不開網頁(v0.
 | 檔案 | 角色 |
 |---|---|
 | `rmon.py` | 監控面板本體。**結構性零 POST**(只用 http.client 發 GET),唯讀 |
-| `launch.py` | 操作殼 + 一條龍入口 `go`:起停 router 只准在這裡,只准子程序/taskkill(永不 import router);router.py 旁有 `router.json` 時自動帶 `--config`(router 該參數無預設值;只驗存在,內容零讀取);`[K]` 有「三因子身分核可、殺無赦禁令」 |
+| `launch.py` | 操作殼 + 一條龍入口 `go`:起停 router 只准在這裡,只准子程序/taskkill(永不 import router);OS 適配器——Windows 走 kernel32(taskkill/埠表/FILETIME,原位不動),POSIX 走 `os.kill`/`ps`/`lsof`/`flock`(建立時間為 `ps etime` 近似、容差 5s;證明不了就拒,方向同 Windows);router.py 旁有 `router.json` 時自動帶 `--config`(router 該參數無預設值;只驗存在,內容零讀取);空白新環境的 `go` 先走一鍵設定精靈(只寫 `router.json`、金鑰一律交給 `--set-key` 門,見上);`[K]` 有「三因子身分核可、殺無赦禁令」 |
 | `monitor.json` | 你的目標設定(host/port/顯示名)。**這裡不准出現金鑰**——欄名含 key/token/secret 會被直接拒絕(含 `names` 的鍵);`names` 只收純字串,巢狀物件直接拒絕 |
 | `monitor.json.example` | 範本 |
-| `!-start.bat` | 雙擊入口(= `launch.py go`;repo 根目錄的 `!-start.bat` 是等價統一入口,委派到這裡) |
-| `tests_rmon.py` | 測試:`python tests_rmon.py`(全綠才算装好) |
+| `!-start.bat` | 雙擊入口(= `launch.py go`;repo 根目錄的 `!-start.bat` 是等價統一入口,委派到這裡;macOS/Linux 的等價入口是根目錄 `start.command`——`#!/bin/sh`,純 ASCII+LF,exec 位在 index 隨樹走) |
+| `tests_rmon.py` | 測試:`python tests_rmon.py`(全綠才算裝好) |
 
 ## 命令(一切都在 terminal 裡,本專案不開網頁)
 
@@ -48,11 +60,12 @@ python launch.py go          # 一條龍:確認服務上線 + 同窗 live 面板
 python launch.py menu        # 只開選單
 python rmon.py               # once:看一眼就走(跨次執行會接上一次的速率快取)
 python rmon.py live          # 儀表板常駐(2s 刷新;q 離開)
+python rmon.py live -v       # 加映 GPU %/盒上線時長兩列(默認面板不收,見〈口徑〉;once/replay 同受 -v)
 python rmon.py diagnose      # 去識別化 JSON(box-A/box-B,實址與目標座標一律剝除)
 python rmon.py --replay FILE # 回放拍序列(JSON 單拍或 JSONL),不碰網路
 ```
 
-求助流程也是 terminal 原生:跑 `python rmon.py diagnose` 把輸出文字直接貼给对方
+求助流程也是 terminal 原生:跑 `python rmon.py diagnose` 把輸出文字直接貼給對方
 (預設已去識別化,連監控目標都不出現;`--full` 才出實址,公開發文前想清楚)。
 
 `live` 期間快速編輯游標會自動關掉(選文字不會凍住畫面),退出全部還原。
@@ -119,15 +132,39 @@ legacy cmd 用素色,要色加 `--color`(真的會開該終端的 VT 輸出位�
 
 | 顯示 | 來源 | 口徑 |
 |---|---|---|
-| `≈N tok/s(估算:字節/4,近 Xs)` | router 逐盒 `stats.bytes_out` 相鄰兩拍差分 ÷4 | **估算**,與 Strata 前端同口径;永不冒充實測;跨度 >3 分鐘不計算。「本窗轉發 +N」走同一把時間尺。舊 router 無 bytes_out 欄時直說「無估算腿」,不會永遠「預熱中」 |
-| `生成 N tok/s(盒實測)` / `上一單 N tok/s(盒實測,現空置)` / `最近實測 N(忙閒未知)` | 盒 `/v1/status` 的 `last_timings.predicted_per_second`(llama.cpp 實測解碼速率) | 是**上一個請求**的實測值;盒空置時自動改標殘值,不裝現況;盒連 `serving` 都缺欄時標「忙閒未知」,None 不准冒充「在忙」 |
-| `近期首字 avg/p95(近 n 筆)` | router 逐盒最近 30 個完成請求的 TTFB 環 | 按請求取樣;舊 router 無此欄時退回終身均值並**標明含探測** |
-| `禮讓閘:關/開/盲/從未證明空閒/問不到` | 首訊號是 router 自己的 `accepting`(它到底放不放行),再看 `reported_age_s` vs `status_interval`(盲窗 = max(3×間隔,5s)) | fail-closed:**unknown 永遠不是 idle**;「開」只在 router 確實在放行且狀態新鮮時出現(缺 si 欄時標「間隔假設1.0s」);拒放時原因(`ext_streak`)**直接附在閘行**,遠端盒沒有借用者行也看得到「為什麼」 |
-| `盒上有非經本 router 的流量(估計)` | `ext_streak>=2` ∧ 狀態新鮮 ∧ 本機盒 | 估計,不點名來源;單拍證據只標「未確認」 |
-| 帳目燈 `●OK/○運動中/!!失配/○灰` | router 十終態恆等式 `requests == Σ`:首拍灰(無基準),靜止 2 拍仍候補,連續 **3 拍**相同且 Σ 合才轉綠 | 缺欄=**永灰=預設行為**,不是故障;型別反裝如實標「型別不符」;比 rmon 新的 router 失配 → 灰但措辭是「**無法區分新增欄位與真失配**」,不替新版辯護 |
-| `≥N 個請求在飛(M 盒未知)` | 逐盒 `inflight` 求和 | 任一盒缺 `inflight` 欄就只宣稱「至少」,不把未知當 0 |
+| `算力:生成中 N tok/s(盒實測·秒級)`(頭列) | 生成中各盒**可顯秒級速率**求和:本拍自報者按新鮮窗計;本拍缺值而上一拍同源值仍在持有窗 max(6×status_interval,15s) 內且盒未閒未 down 者,按其取樣齡續計(DV-R30) | **屏上宣稱現行之 tok/s 的唯一來源(F4 口徑甲;DV-R29/F6 秒級重錨;DV-R30 持有層)**:盒自己量的**秒級**即時速率(`/metrics live.tok_s`)原樣轉發;每單均值永不冒充現值。全入和樣本新鮮掛 `(盒實測·秒級)`;有持有樣本入和改掛 `(盒實測·秒級,最舊取樣 X.Xs前)` -- **數字不閃、齡必須上屏**(主人律:不真壞不標不知道);忙而無秒級可入和的盒數後掛「;另有 N 盒速率未入和」 |
+| `算力趨勢: ▂▄█`(常駐列) | 40 拍環**每拍必入列**:busy 秒級已知/持有有效=數值、持有失效=「·」、空置=0(畫底格 ▁) | DV-R30(主人令「量化圖要常駐」):**F4「空置不入列」經此廢止** -- 趨勢不再嵌在生成中分支裡,任何相位都在,不再一下有一下沒有。高矮只在環內自比;一拍一點是其真歷史,不假裝長趨勢 |
+| `生成中 轉發 X KB/s`(DV-R30 起無括號:單位自明,「未報」的失敗語氣在能取得資訊的相位不該出現) | router `/stats` 的 `live_bytes_s`(逐 chunk 計帳、拍差 d/dt 的**純位元組率**) | 有盒生成中、頭列卻湊不出任何秒級速率時的誠實語言(頭列對全艦隊說話:「生成中」是艦隊級陳述,轉發率為生成中各盒之和)(F6 重標:殘值均值在場時喊「未報 token 率」是謊,該喊的是未報**秒級**);舊「字節/4 冒充 tok/s」已由主人驗收判死(Claude 形 SSE 每事件一個 JSON 外殼,高估 ~61x:面板 1603 vs 盒實測 26.2),主畫面零(tok/s 假估算)|
+| `算力:空閒` / `問不到(忙閒未知)` | 盒自報 `serving` 真值 ∧ router 自報 `inflight` | 空置**不印任何數字**(殘值不算現況);serving 缺欄**且無在飛請求**才說問不到——缺欄但在飛(`inflight>0`)是 router 自家正面證據,視同在忙(DV-R30 乙案,消除與頭列「N 個請求在飛」的同屏自相矛盾);None 本身不准冒充在忙 |
+| `≈N tok/s(估算:字節/4)`(僅 -v 與 JSON) | `stats.bytes_out` 相鄰兩拍差分 ÷4 | F4 起**退出主畫面**:留給 `/converged` 判讀腿(`diagnose` JSON `tok_s_est`),屏上不印;跨度 >3 分鐘不計算 |
+| `生成 N tok/s(盒實測·秒級)` / `生成 N tok/s(盒實測,取樣 X.Xs前)` / `生成中(本輪已跑 X.Xs)` / `生成中` / `上一單均值 N tok/s(盒實測)` / `上一單均值 N tok/s(盒實測,現空置)` / `最近實測均值 N tok/s(盒實測,忙閒未知)` | 秒級=盒自報 `live.tok_s`(經 router `tok_s_now` 槽),本拍缺值時由持有窗續顯(齡上屏);**本輪已跑**=router 自家階段鐘 `cur_req_age_s`(inflight 0→非零沿蓋戳=**busy 時段鐘**:多單重疊共享同一段、盒清空才歸零重置;空盒 `null`,負值=僞像照 None);均值=`/v1/status` 的 `last_timings.predicted_per_second`(llama.cpp 對**上一個請求**的實測解碼速率) | DV-R30 三級梯:新鮮原句→持有具齡→**階段即資訊**(prefill 等盒不合作的相位也有 router 自家的帳,「生成中」本身不是缺陷)。裸的 `生成 N tok/s` 仍是 DV-R29/F6 揪出的謊(上一單速率冒充現行),均值只准**具名殘值**;空置標「現空置」、越持有窗/down 的凍結樣本落「忙閒未知」過去式。**「問不到/不知道/未報」詞族禁入正常路徑**(router 可達、盒未 down、在飛或 serving 在場時) -- `TestRateContinuityLaw` 總閘以行為鎖釘死,退場詞只留真故障層 |
+| `轉發 X KB/s`(逐盒) | 該盒 `live_bytes_s` | 該盒生成中且本拍有逐 chunk 位元組帳時出現(與秒級/均值句並存各說各的尺);舊變體「(此盒未報 token 率)」隨 DV-R30 **退場**——失敗語氣在能取得資訊的相位不該出現 |
+| `近期首字 avg Xs ▃(近 n 筆)` | router 逐盒最近 30 個完成請求的 TTFB 環 | 按請求取樣;<1s ▁ / <2s ▃ / <4s ▅ / 否則 ▇。**p95 退 -v**(存在表裁決);舊 router 無此欄時退回終身均值並**標明含探測** |
+| `在飛 1/2 ▉▯` | 逐盒 `inflight`/`max_inflight` | 數字仍在,圖只是加速閱讀(>8 槽不畫圖只留數字);頭列 `≥N 個請求在飛(M 盒未知)` 任一盒缺欄就只宣稱「至少」 |
+| `禮讓閘:關/開/盲/從未證明空閒/接單狀態待確認(重試中)`(DV-R30:舊變體屬退場詞族,說等待不說失敗) | 首訊號是 router 自己的 `accepting`(它到底放不放行),再看 `reported_age_s` vs `status_interval`(盲窗 = max(3×間隔,5s)) | fail-closed:**unknown 永遠不是 idle**;「開」只在 router 確實在放行且狀態新鮮時出現(缺 si 欄時標「間隔假設1.0s」);拒放時原因(`ext_streak`)**直接附在閘行**,遠端盒沒有借用者行也看得到「為什麼」 |
+| `盒上有非經本 router 的流量(估計)` | `ext_streak>=2` ∧ 狀態新鮮 ∧ 本機盒 | 估計,不點名來源;單拍證據過窗同盲、窗內只標「未確認」 |
+| 帳目行(只在不可信時出現)`○帳目不驗` / `!!帳目失配(不可信)` | router 十終態恆等式 `requests == Σ`:首拍灰(無基準),靜止 2 拍仍候補,連續 **3 拍**相同且 Σ 合才轉綠 | F4 存在表:**綠/運動態零敘事**(帳目在動不是資訊);灰=缺欄不驗(預設行為,非故障)、紅=失配不可信,兩者必說話。比 rmon 新的 router 失配 → 灰但措辭是「**無法區分新增欄位與真失配**」,不替新版辯護 |
+| `事件 HH:MM:SS 地端 DOWN`(找回的資訊) | 面板側狀態遷移环(30 條):DOWN/恢復/搬遷(遷移=router `migrations_from` 前進)| 最近 3 條具名時刻;首拍不憑空編事件(無前拍=無遷移可報)|
 
 **None 不編 0**:拿不到的數顯示 `—`/「預熱中」/「從未回報」/「未知」,絕不顯示假數字。
+
+**v0.4.0 起(F3b)面板精簡**:`GPU %` 與 `盒上線` 兩列已移出默認面板(任何終端
+寬度都不收),`-v/--verbose` 才加映(自 v0.5.0 起 `盒自報總載入` 同列降級),
+上線時長屬穩定態噪音。內部儀表(`cap_slots`/`t_bar_*`/`inflation`/
+`estimator_mode`/`feed_blind`)只在 JSON 導出,面板任何模式都不收(keep-out 鎖)。
+沒有贏得存在的資訊被改版丟掉——降級的出口就是 `-v`(DEATH 註)。
+
+**v0.5.0(F4,主人驗收判死後的重新定義;DV-R29/F6 再把尺重錨到秒級)**:屏上 tok/s 只剩一個來源=盒自報**秒級**即時值
+(`tok_s_now` 原樣轉發;此處原寫 `decode_tok_s`=每單均值——它是**上一個請求**的速率,生成中不得冒充現行,只准以具名殘值存在);轉發側只說**純位元組率**(`live_bytes_s`,舊
+`live_tok_s`=字節/4 在真實 Claude 形 SSE 上高估 ~61x——面板 1603 vs 盒 26.2——
+整族退役,連欄名帶口徑,由鎖封死「不能意外回魂」)。空置不印數字、忙閒問不到
+就說問不到;`盒自報總載入`/`p95`/`schema@` 降 -v;帳目行綠/運動態零敘事、灰紅
+必說話;找回算力趨勢 sparkline 與 failover/恢復/搬遷事件行。判讀載入請看頭列
+busy 態與逐盒近期首字。
+**[A] 端點管理(選單,主人令併入)**:`launch.py` 選單 `[A]` 在既有設定上新增/刪除
+端點、開金鑰門——只附加(其餘端點每一欄原樣不動)、只刪具名、最後一個端點拒刪、
+壞檔拒辦絕不修復、開門後檔案被人動過即拒寫、EOF=一個字元都不寫;生效靠回選單
+`[K]`→`[S]`,門絕不自動起停 router。
 
 ## 資安紅線(整套代碼的結構性約束,有測試把關)
 
@@ -135,7 +172,7 @@ legacy cmd 用素色,要色加 `--color`(真的會開該終端的 VT 輸出位�
 - 金鑰不進這套系統:不讀 `*.keys.json`、不讀 `router.json` 內容(`[C]` 只看存在與大小)、
   `monitor.json` 拒絕金鑰形狀的欄位名。金鑰進出的唯一門是 `router.py --set-key`(DPAPI 加密落盤;
   坦白講:同身分的其他程序仍能解密——DPAPI 防的是檔案被掃走/備份外流,不防你機器上的同用戶惡意程序)。
-- `diagnose` 預設去識別化:盒改號 box-A/B、URL 不出現、**連監控目標本身也不印**(只出
+- `diagnose` 預設去識別化:盒改號 box-A/B(`events_log` 同過這張圖,圖外舊盒落 `box-?`)、URL 不出現、**連監控目標本身也不印**(只出
   `target_kind: loopback/remote`);`--full` 才出實址與真實盒名。
 - `/stats` 回來的任何字串先過清洗才准進畫面:換行/Tab 轉**可見**形態(`\n`,防整行偽造),
   escape/C0/C1/不可見格式化字元(Cf)/半代字元剝除,超長截斷標 `[截斷]`。面板渲染路徑端對端零 ESC。
@@ -157,7 +194,8 @@ legacy cmd 用素色,要色加 `--color`(真的會開該終端的 VT 輸出位�
 - 啟動時若印 `! monitor.json 缺失/損壞`:代表你**還沒建立設定**,本殼只是暫時拿內建預設
   (`127.0.0.1:8088`)探活並會明確宣告——這不是 router 壞了,由 `monitor.json.example`
   複製一份 `monitor.json` 改好就好(未配置的程式不會假裝知道你要看哪台)。
-- 状態檔在 `%LOCALAPPDATA%\strata-monitor\`(速率快取**按目標分流檔**、多機切換互不覆蓋、
+- 状態檔在 `%LOCALAPPDATA%\strata-monitor\`(POSIX:`~/strata-monitor/`——該處沒有
+  `LOCALAPPDATA`,落回家目錄;`RMON_STATE_DIR` 可覆寫)(速率快取**按目標分流檔**、多機切換互不覆蓋、
   90 天沒再用的舊目標快取自動回收、`router.pid.json`、router.log、`watch-<tag>.lock`(值守鎖)、`watch-<tag>.halt`(停機意圖)、`watchdog.log`(值守事件)。
 - 環境變數(進階,一般不用設):`RMON_CONFIG` 指定 monitor.json 路徑;`RMON_STATE_DIR`
   指定狀態目錄(測試/多-instance 用);`RMON_NO_FRAME=1` 關掉固定框(退回 v0.1.4 追加);
@@ -186,7 +224,7 @@ legacy cmd 用素色,要色加 `--color`(真的會開該終端的 VT 輸出位�
   30s 就要 ~96 秒——加速面板就是加速偵測。
 - **router 升級後的同步儀式**:`router.py` 的 `VERSION` 超過 rmon 的 `SCHEMA_KNOWN_MAX` 時,
   帳目燈對新版失配只能宣稱「未知」(灰)。發新版請順手把 `SCHEMA_KNOWN_MAX` 抬高,router 的
-  帳目終端增減時並同步 `TERMS`(v1.2.16 起第 11 項為 `passthrough_gets`),然後重跑
+  帳目終端增減時並同步 `TERMS`(現行第 11 項為 `passthrough_gets`),然後重跑
   `tests_rmon.py`——這是 rmon 唯一需要人工維護的常量。
 
 ## 給審查者
@@ -199,7 +237,9 @@ legacy cmd 用素色,要色加 `--color`(真的會開該終端的 VT 輸出位�
 
 - 值守的測試紅:`launch.py`+`rmon.py` 生產源**零** `assume_yes=True` 呼叫者
   (`do_start_core` 那個參數是測試縫,由源碼掃描鎖死);鎖紀律 `msvcrt.LK_NBLCK`/
-  `LK_UNLCK` 之外出現即紅——阻塞鎖會凍面板的拍,准不得。
+  `LK_UNLCK` 之外出現即紅——阻塞鎖會凍面板的拍,准不得;POSIX 孿生受同一把律約束
+  (`fcntl.flock` 取鎖必帶 `LOCK_NB`,由同源掃描鎖住),孿生的真行為測試
+  (`TestPosixOracles`)在 Windows 上跳過、在 CI 的 macOS leg 真燒。
 - 金絲雀預設跑,只佔 **93xx** 測試埠(埠被佔=誠實可見跳過;永不碰 9177-9199、
   永不碰生產),會真生子程序:**測試端零 ad-hoc kill** —— 唯一對外 kill 走產品
   自己的 `[K]` 三因子路徑(樁程序由它收拾,測完還斷言端口真空),外加兩程序鎖

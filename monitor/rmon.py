@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -25,7 +26,7 @@ import sys
 import time
 import unicodedata
 
-VERSION = "0.3.0"
+VERSION = "0.5.0"
 SCHEMA_KNOWN_MAX = (1, 2, 17)           # rmon 內建對照的 router schema 上限
 TERMS = ["sticky_hits", "new_placements", "migrations", "pinned", "last_resort",
          "overflow_placements", "overflow_rollbacks", "overflow_fizzles",
@@ -201,7 +202,7 @@ def _classify(exc):
         return "reset"
     if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (10053, 10054):
         # WSAECONNABORTED:Windows 端偶發直接中止(本機堆疊/軟體切線),語意是
-        # 「中途被切」,不是「沒人監聽」-- 誤報 refused 會把使用者導向错误那帖藥。
+        # 「中途被切」,不是「沒人監聽」-- 誤報 refused 會把使用者導向錯誤那帖藥。
         return "reset"
     if isinstance(exc, (http.client.HTTPException, ValueError, UnicodeError)):
         return "http"
@@ -244,7 +245,14 @@ def _pick_float(d, k):
     if isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
-        return float(v)
+        # L2/P4: nan/inf never reach print. The router finite-gates its wire
+        # (locks at the parse choke), but a reader never trusts a sender
+        # (R4-B/F1 family, reader side).
+        try:
+            _f = float(v)
+        except (OverflowError, ValueError):
+            return None
+        return _f if math.isfinite(_f) else None
     return None
 
 
@@ -301,7 +309,7 @@ def _gate_state(be, si_eff, si_assumed):
             if (_pick_int(be, "ext_streak") or 0) >= 2 else None
         return "關:router 現正拒絕放置", why
     if acc is None:
-        return "問不到 accepting(fail-closed)", None
+        return "接單狀態待確認(重試中)", None
     blind = max(3.0 * si_eff, 5.0)
     age = _pick_float(be, "reported_age_s")
     if age is None:                    # router 端 reported_age_s=None => 從未回報
@@ -332,6 +340,11 @@ def build(snapshot, prev, now):
     si = m["status_interval"]
     m["si_assumed"] = si is None
     si_eff = si if si is not None else 1.0
+    # DV-R30(主人令:不真壞不標不知道):NOW 宣稱三級=新鮮(原 FRESH30 窗)/
+    # 持有(HOLD30 內同源秒級值具齡續顯)/階段齡(cur_req_age_s)。兩窗同族尺,
+    # HOLD=6×si 下限 15s -- 對齊盒端 live.tok_s 爆發供樣的缺樣度量(21/136)。
+    FRESH30 = max(3.0 * si_eff, 5.0)
+    HOLD30 = max(6.0 * si_eff, 15.0)
 
     inst_change = False
     if prev:
@@ -380,6 +393,17 @@ def build(snapshot, prev, now):
              "reported_age_s": _pick_float(be, "reported_age_s"),
              "ext_streak": _pick_int(be, "ext_streak"),
              "decode_tok_s": _pick_float(rep, "decode_tok_s"),
+             # DV-R29/F6 兩把尺兩個槽:tok_s_now=盒自報秒級即時值(/metrics 的
+             # live.tok_s,router busy 時補槽),屏上「生成中」的唯一合法來源
+             # -- 且只准新鮮樣本發言(新舊閘見 rep_fresh,L1b-P2-1);
+             # decode_tok_s 自此淪為每單均值殘值 -- 出現在畫面上必帶「均值」具名。
+             # 缺欄(較舊 router)=盲,不是 0(加性欄位律)。
+             "tok_s_now": _pick_float(rep, "tok_s_now"),
+             # 即時腿(DV-R28/F3,F4 口徑):router 逐 chunk 計帳的 poller-window
+             # PLAIN 位元組率。舊 live_tok_s(字節/4)已被主人驗收判死(61x),
+             # 面板不再有任何來源用它冒充 tok/s;缺欄(較舊 router)與 None
+             # 同義=盲,不是 0。
+             "live_bytes_s": _pick_float(be, "live_bytes_s"),
              "box_uptime_s": _pick_int(rep, "box_uptime_s"),
              "gpu_util_pct": _pick_int(rep, "gpu_util_pct"),
              "avg_ttfb_s": _pick_float(be, "avg_ttfb_s"),
@@ -389,20 +413,58 @@ def build(snapshot, prev, now):
              "down_remaining_s": _pick_float(be, "down_remaining_s"),
              "half_open_trial": be.get("half_open_trial") if isinstance(be.get("half_open_trial"), bool) else None,
              "connect_failures": _pick_int(be, "connect_failures"),
+             "migrations_from": _pick_int(be.get("stats") if isinstance(be.get("stats"), dict) else {}, "migrations_from"),
              "box_requests": _pick_int(be.get("stats") if isinstance(be.get("stats"), dict) else {}, "requests"),
              "bytes_out": _pick_int(be.get("stats") if isinstance(be.get("stats"), dict) else {}, "bytes_out")}
         b["loopback"] = _loopback(b["url"] or "")
+        # DV-R30:router 自家常階段鐘(inflight 0→非零沿蓋戳、歸零 None);
+        # 負值=時鐘僞像→None(R1-A/F14 家風)。
+        _cra = _pick_float(be, "cur_req_age_s")
+        b["cur_req_age_s"] = _cra if (_cra is not None and _cra >= 0.0) else None
+        # 新舊閘(DV-R29/L1b-P2-1):宣稱「現在」的面(生成中/秒級率/空置)一律要求
+        # max(3×status_interval, 5s) 以內的樣本 -- 借用者估計與禮讓盲窗同一把尺,
+        # 非新常數;/stats 不發布逐盒間隔,統一採全局間隔只会偏嚴永不偏信(R6a-F3 註)。
+        b["rep_fresh"] = (b["reported_age_s"] is not None
+                          and 0.0 <= b["reported_age_s"]
+                          and b["reported_age_s"] <= FRESH30)
+        # DV-R30 速率顯示鏈:本拍帶秒級=取本拍(齡=本拍齡);缺=上一拍同源值
+        # 仍在 HOLD30 內且盒未閒未 down→持有續顯(齡上屏);否則不顯(落階段語)。
+        _tv30 = b["tok_s_now"]
+        _pt30 = prev_boxes.get(bid) or {}
+        if (_tv30 is not None and b["reported_age_s"] is not None
+                and b["reported_age_s"] >= 0.0):
+            b["tok_disp"] = _tv30
+            b["tok_at"] = now - b["reported_age_s"]
+        else:
+            _pv30, _pa30 = _pt30.get("tok_disp"), _pt30.get("tok_at")
+            if (_pv30 is not None and isinstance(_pv30, (int, float))
+                    and not isinstance(_pv30, bool)
+                    and isinstance(_pa30, (int, float))
+                    and not isinstance(_pa30, bool)
+                    and (b["serving"] or (b["inflight"] or 0) > 0)
+                    and (b["state"] or "").lower() != "down"
+                    and 0.0 <= now - _pa30 <= HOLD30):
+                b["tok_disp"] = _pv30
+                b["tok_at"] = _pa30
+            else:
+                b["tok_disp"] = None
+                b["tok_at"] = None
+        b["tok_disp_age"] = (now - b["tok_at"]) if b["tok_at"] is not None else None
+        # 「新鮮」= 本拍盒自報且本拍樣本新鮮(齡≤FRESH30);持有值縱齡合窗也是持有,
+        # 必掛「取樣 Xs前」-- 4.0s 的持有值說「秒級」就是在說現在,而它不是(R30 律)。
+        b["tok_fresh"] = (b["tok_s_now"] is not None and b["rep_fresh"])
+        b["in_hold_window"] = (b["reported_age_s"] is not None
+                               and 0.0 <= b["reported_age_s"] <= HOLD30)
         if b["require_idle"]:
             g, ev = _gate_state(b, si_eff, m["si_assumed"])
             b["gate"] = g
             b["gate_ev"] = ev
         else:
             b["gate"] = None
-        # 借用者估計:ext_streak>=2 ∧ 新鮮 ∧ 本機盒(去「朋友」點名)
-        if b["ext_streak"] is not None and b["ext_streak"] >= 2 and b["loopback"] \
-                and b["reported_age_s"] is not None and b["reported_age_s"] <= max(3.0 * si_eff, 5.0):
+        # 借用者估計:ext_streak>=2 ∧ 新鮮 ∧ 本機盒(去「朋友」點名;新舊判定共用 rep_fresh)
+        if b["ext_streak"] is not None and b["ext_streak"] >= 2 and b["loopback"] and b["rep_fresh"]:
             b["borrow"] = "盒上有非經本 router 的流量(估計,來源不限)"
-        elif b["ext_streak"] == 1:
+        elif b["ext_streak"] == 1 and b["rep_fresh"]:
             b["borrow"] = "未確認(單拍證據)"
         else:
             b["borrow"] = None
@@ -421,13 +483,80 @@ def build(snapshot, prev, now):
                 have_bytes = True
         m["boxes"].append(b)
 
-    # 混合算力 tok/s(估算腿:字節/4,與 Strata 前端同口徑)
+    # 混合算力 tok/s(估算腿:字節/4)。F4(主人驗收判死 61x):此值自此只活在
+    # 模型與 diagnose JSON(=/converged 判讀腿),主畫面不再印它 -- 屏上唯一
+    # tok/s 來源是盒自報秒級 instantaneous(DV-R29/F6 後;見 headline 分類)。
     m["tok_s_est"] = None
     m["tok_s_span_s"] = None
     m["no_bytes_leg"] = bool(boxes) and all(b["bytes_out"] is None for b in m["boxes"])
     if prev and not inst_change and have_bytes and span_ok:
         m["tok_s_est"] = round(total_bytes / dt_prev / 4.0, 1)
         m["tok_s_span_s"] = round(dt_prev, 1)
+
+    # 即時腿(DV-R28/F3,F4 口徑):生成中的盒 PLAIN 位元組率求和;盲盒(None/缺欄)
+    # 不計入也不冒充 0 -- 全盲=None,缺席本身就是「現在沒有東西在生成」的陳述
+    _live_vals = [b["live_bytes_s"] for b in m["boxes"] if b.get("live_bytes_s") is not None]
+    m["live_bytes_s"] = round(sum(_live_vals), 1) if _live_vals else None
+
+    # headline 分類(DV-R28/F4 存在表,DV-R29/F6 秒級重錨,DV-R30 持有窗):
+    # 生成中屏上 tok/s 的唯一來源=盒自報**秒級**即時值(每單均值 decode_tok_s 已
+    # 退為殘值,永不入 headline)。busy 判= serving 真值 ∧ 樣本在 HOLD30 內 ∧ state≠
+    # down;DV-R29 只准新鮮窗 -- R30(主人令)把「過窗即盲」升為「窗內具齡持有」:
+    # 數字不閃,齡必須上屏(持有句/頭列最舊取樣齡),越 HOLD 才是真盲落過去式。
+    # None(忙閒問不到)從不冒充非 0=在忙(R3-P3-3 家風)。L2-P3-1 乙案:inflight>0
+    # 是 router 自報的正面證據,視同在忙(serving 缺欄不豁免) -- 承載鏈本就用同一
+    # disjunct,兩處判据自此一致;None 本身仍永不製造證據(缺欄+無在飛=如實未知)。
+    _busy = [b for b in m["boxes"]
+             if (b["serving"] or (b["inflight"] or 0) > 0) and b["in_hold_window"]
+             and (b["state"] or "").lower() != "down"]
+    _idle_known = (bool(m["boxes"]) and not _busy
+                   # 死機艦隊不得被頭列稱「空閒」(L2 OBS 升採:_busy 已排 down,對稱)
+                   and all(b["serving"] == 0 and b["rep_fresh"]
+                           and (b["state"] or "").lower() != "down"
+                           for b in m["boxes"]))
+    # DV-R30/L1b: 頭列「生成中 轉發」說的是生成中的位元組 -- 求和只准收 busy 盒;
+    # idle 盒的 fresh 0.0/弱樣本不得把頭列推到「轉發 0 B/s」(數不謊,語氣謊)。
+    _busy_bytes = [b["live_bytes_s"] for b in _busy
+                   if b.get("live_bytes_s") is not None]
+    m["live_bytes_busy_s"] = round(sum(_busy_bytes), 1) if _busy_bytes else None
+    _known = [b["tok_disp"] for b in _busy if b["tok_disp"] is not None]
+    _ages30 = [b["tok_disp_age"] for b in _busy
+               if b["tok_disp"] is not None and b["tok_disp_age"] is not None]
+    m["head_all_fresh"] = bool(_known) and all(
+        b["tok_fresh"] for b in _busy if b["tok_disp"] is not None)
+    m["head_age_s"] = max(_ages30) if _ages30 else None
+    m["busy_n"] = len(_busy)
+    m["head_tok_s"] = round(sum(_known), 1) if _known else None
+    m["head_unreported_n"] = len(_busy) - len(_known)
+    m["idle_known"] = _idle_known
+    # 算力趨勢 ring(DV-R30 常駐版,主人令「量化圖要常駐」):每拍入列 --
+    # busy 已知/持有有效=數值、busy 持有失效=None 畫「·」、空置=0(真實佔空比)。
+    # F4「空置不入列」經此廢止(法律變更具名):圖不再一下有一下沒有。
+    _hist = list(prev.get("hist") or []) if isinstance(prev, dict) else []
+    if _busy:
+        _hist.append(m["head_tok_s"])
+    elif m["idle_known"]:
+        _hist.append(0)
+    else:
+        _hist.append(None)
+    m["hist"] = _hist[-40:]
+    # 事件 ring(找回的資訊):DOWN / 恢復 / 搬遷(遷移=本拍 migrations_from 前進)
+    _ev = list(prev.get("events_log") or []) if isinstance(prev, dict) else []
+    if prev:
+        for b in m["boxes"]:
+            pb = prev_boxes.get(b["id"]) or {}
+            ps = pb.get("state")
+            cs = b.get("state")
+            if cs == "down" and ps is not None and ps != "down":
+                _ev.append({"t": now, "id": b["id"], "kind": "down"})
+            elif cs and cs != "down" and ps == "down":
+                _ev.append({"t": now, "id": b["id"], "kind": "up"})
+            pm = pb.get("migrations_from")
+            if b["migrations_from"] is not None and pm is not None:
+                _dm = b["migrations_from"] - pm
+                if _dm > 0:
+                    _ev.append({"t": now, "id": b["id"], "kind": "migrate", "n": _dm})
+    m["events_log"] = _ev[-30:]
 
     # 帳目燈(三態;缺欄=永灰=意圖;新版失配=灰但措辭誠實;綠需連續 3 拍靜止)
     req = m["requests"]
@@ -494,13 +623,42 @@ def cache_load(cfg):
     if boxes is not None and (not isinstance(boxes, list)
                               or not all(isinstance(b, dict) for b in boxes)):
         return None
+    # DV-R30/L2-P2-1:逐盒承載欄也被 build 讀進算術(持有鏈 sum/格式化/比較) --
+    # top-level 同款病 R3-P2-1 修過一次,逐盒欄是同族漏網:型別不對=整檔當無前拍。
+    for _pbox in (boxes or []):
+        for k in ("tok_disp", "tok_at", "migrations_from"):
+            v = _pbox.get(k)
+            if v is not None and (not isinstance(v, (int, float))
+                                  or isinstance(v, bool)):
+                return None
     # build 會對這些 top-level 欄做算術/比較(R3-P2-1):任一型別不對就是裸
     # TypeError,而且拋在 cache_save 之前 -- 壞 cache 將永不自癒。只准 int|None。
     for k in ("requests", "started_at", "ledger_total", "ledger_streak"):
         v = d.get(k)
         if v is not None and (not isinstance(v, int) or isinstance(v, bool)):
             return None
+    # hist/events ring(F4)同風形態閘:型別不對=當無前拍,不拿裸 traceback 換 UX
+    hist = d.get("hist")
+    if hist is not None and (not isinstance(hist, list)
+                             or not all(h is None or (isinstance(h, (int, float)) and not isinstance(h, bool))
+                                        for h in hist)):
+        return None
+    evl = d.get("events_log")
+    if evl is not None and (not isinstance(evl, list)
+                            or not all(isinstance(e, dict) for e in evl)):
+        return None
     return d
+
+
+def _persist_boxes(model):
+    """DV-R30/L1b-P1: 跨拍承載的逐盒欄位只有這一份列舉 -- cache_save 與
+    replay 的 _tick_prev 共用,持有鏈(tok_disp/tok_at)必須過得了持久化邊界
+    (上一拍五欄各自枚舉,恰好把持有的兩欄漏在門外;兩枚舉必漂移,故收成一扇)。"""
+    return [{"id": b["id"], "requests": b.get("box_requests"),
+             "bytes_out": b.get("bytes_out"), "state": b.get("state"),
+             "migrations_from": b.get("migrations_from"),
+             "tok_disp": b.get("tok_disp"), "tok_at": b.get("tok_at")}
+            for b in model["boxes"]]
 
 
 def cache_save(cfg, model):
@@ -511,8 +669,9 @@ def cache_save(cfg, model):
              "started_at": model.get("started_at"),
              "ledger_total": (model.get("ledger") or {}).get("total"),
              "ledger_streak": (model.get("ledger") or {}).get("streak"),
-             "boxes": [{"id": b["id"], "requests": b.get("box_requests"),
-                        "bytes_out": b.get("bytes_out")} for b in model["boxes"]]}
+             "hist": list(model.get("hist") or [])[-40:],
+             "events_log": list(model.get("events_log") or [])[-30:],
+             "boxes": _persist_boxes(model)}
         path = _cache_file(cfg)
         _atomic_write(path, json.dumps(c, ensure_ascii=True))
         _gc_caches(path)
@@ -559,14 +718,57 @@ def _c(text, code, use_color):
 
 
 STATE_LABEL = {"healthy": "健康", "down": "DOWN", "suspect": "連線不穩(仍在服務)"}
-LIGHT = {"green": "●帳目OK", "motion": "○帳目運動中", "gray": "○帳目灰", "red": "!!帳目失配"}
+# 帳目自此只在不可信時說話(F4 存在表):綠/運動態零敘事,灰=不驗、紅=失配不可信。
+_SPARK = "▁▂▃▄▅▆▇█"
 
 
-def render(model, cfg, width=None, color=False, dead=None, replay=False):
-    w = width or min(shutil.get_terminal_size((88, 24)).columns, 100)
-    narrow = w < 78
+def _fmt_br(v):
+    """誠實位元組率:盲盒生成中的唯一速率語言(F4,口徑甲)。"""
+    if v >= 1024.0:
+        return "%.1f KB/s" % (v / 1024.0)
+    return "%.0f B/s" % v
+
+
+def _spark(hist):
+    """算力趨勢(DV-R30 常駐版):數值柱按比例、空置拍畫 ▁(底)、盲拍畫 ·。
+    「少於兩拍不畫」隨常駐律退場:環有內容線就在;高矮只在環內自比,且已知
+    正值不足兩拍時連自比都不做 -- 中性「·」,一拍不豎尺。"""
+    vals = [h for h in hist if isinstance(h, (int, float)) and not isinstance(h, bool) and h > 0]
+    if not hist:
+        return ""
+    mx = max(vals) if vals else 1.0
+    g = ""
+    for h in hist:
+        if not isinstance(h, (int, float)) or isinstance(h, bool):
+            g += "·"
+        elif h <= 0:
+            g += _SPARK[0]
+        else:
+            # 環內已知正值 <2 拍:一把尺量不出比較 -- 畫中性「·」(CHANGELOG 原文
+            # 「a one-point ring shows a neutral dot」由本行兌現;L1b-P2)。
+            g += "·" if len(vals) < 2 else _SPARK[max(0, min(7, int(round(h / mx * 7.0))))]
+    return g
+
+
+def _ttfb_bar(avg):
+    """首字延迟柱:<1s ▁ / <2s ▃ / <4s ▅ / 否則 ▇(直觀化,數值仍在旁)。"""
+    return "▁" if avg < 1.0 else ("▃" if avg < 2.0 else ("▅" if avg < 4.0 else "▇"))
+
+
+def _inflight_bar(inf, mx):
+    """在飛槽位圖:▉=占用 ▯=空;數字仍具名在旁,圖只是加速閱讀。"""
+    if mx is None or mx <= 0 or mx > 8 or inf is None or inf < 0:
+        return ""
+    return " " + "".join("▉" if i < inf else "▯" for i in range(mx))
+
+
+def render(model, cfg, width=None, color=False, dead=None, replay=False, verbose=False):
+    # width 自此不消耗面板列(F3b 後無寬度閘列:降級改由 verbose 門決定);
+    # 參數保留 -- 呼叫端與鎖都傳它,契约不動、死算式不留。
     L = []
-    head = "rmon v%s · schema@%s" % (model.get("rmon", VERSION), model.get("schema_known", "?"))
+    head = "rmon v%s" % model.get("rmon", VERSION)
+    if verbose:
+        head += " · schema@%s" % model.get("schema_known", "?")
     if replay:
         head = "REPLAY 回放(非即時)"
     L.append(_c(head, "90", color))
@@ -582,26 +784,54 @@ def render(model, cfg, width=None, color=False, dead=None, replay=False):
     if model.get("time_skew_s") is not None:
         line1 += " · 與 router 時鐘差 %ss(延遲/校時,非漂移)" % model["time_skew_s"]
     L.append(line1)
+    # 帳目(F4 存在表):綠/運動態=零敘事(它只是在動,不是資訊);灰紅必說話。
     led = model.get("ledger") or {}
-    ledline = LIGHT.get(led.get("light"), "○帳目")
-    if led.get("delta"):
-        ledline += "(差%s)" % led["delta"]
-    ledline += " -- %s" % led.get("why", "")
-    col = {"green": "1;32", "red": "1;31", "motion": "90", "gray": "90"}.get(led.get("light"), "0")
-    L.append(_c(ledline, col, color))
+    light = led.get("light")
+    if light in ("gray", "red"):
+        ledline = "!!帳目失配(不可信)" if light == "red" else "○帳目不驗"
+        if led.get("delta"):
+            ledline += "(差%s)" % led["delta"]
+        ledline += " -- %s" % led.get("why", "")
+        L.append(_c(ledline, "1;31" if light == "red" else "90", color))
+    # 算力 headline(F4 口徑甲,DV-R29/F6 秒級重錨,L1b-P2-1 新舊閘):生成中
+    # tok/s 只來自盒自報秒級即時值(tok_s_now),且只數新鮮未判 down 的盒 --
+    # 凍結樣本(router 仍掛舊值)永不冒充現在,連同不可見盒一起走問不到;
+    # 盲盒生成中只說位元組率並自報「未報秒級」;空置不印任何數字。
+    # 估算腿(字節/4)已死於主屏。
     tk = []
-    if model.get("tok_s_est") is not None:
-        tk.append("≈%s tok/s(估算:字節/4,近 %ss)" % (model["tok_s_est"], model.get("tok_s_span_s")))
-    elif model.get("no_bytes_leg"):
-        tk.append("估算腿:此 router 未發布 bytes_out(較舊版無此欄,不會预热)")
+    if model.get("busy_n"):
+        if model.get("head_tok_s") is not None:
+            if model.get("head_all_fresh"):
+                seg = "生成中 %g tok/s(盒實測·秒級)" % model["head_tok_s"]
+            else:
+                # 持有樣本入和必帶齡 -- 這是持有態唯一合法語態(主人律)。
+                seg = "生成中 %g tok/s(盒實測·秒級,最舊取樣 %.1fs前)" % (
+                    model["head_tok_s"], model.get("head_age_s") or 0.0)
+            if model.get("head_unreported_n"):
+                seg += ";另有 %d 盒速率未入和" % model["head_unreported_n"]
+            tk.append(seg)
+        elif model.get("live_bytes_busy_s") is not None:
+            # 兜底只說自己在說的事:生成中盒的轉發位元組率(單位自明)。
+            tk.append("生成中 轉發 %s" % _fmt_br(model["live_bytes_busy_s"]))
+        else:
+            tk.append("生成中")
+    elif model.get("idle_known"):
+        tk.append("空閒")
     else:
-        tk.append("tok/s 預熱中(需相鄰兩拍)")
+        tk.append("問不到(忙閒未知)")
     if model.get("inflight_unknown"):
         tk.append("≥%d 個請求在飛(%d 盒未知)" % (model.get("inflight_fleet", 0),
                                                  model["inflight_unknown"]))
     else:
         tk.append("%d 個請求在飛" % model.get("inflight_fleet", 0))
     L.append("算力:" + " · ".join(tk))
+    # DV-R30:趨勢常駐成行(主人令) -- 不再嵌 busy 分支,任何相位都在。
+    L.append("算力趨勢: " + _spark(model.get("hist") or []))
+    if verbose and model.get("tok_s_est") is not None:
+        L.append(_c("估算腿(字節/4,僅判讀用,非屏上口徑):%s tok/s 近 %ss"
+                    % (model["tok_s_est"], model.get("tok_s_span_s")), "90", color))
+    elif verbose and model.get("no_bytes_leg"):
+        L.append(_c("估算腿:此 router 未發布 bytes_out(較舊版無此欄)", "90", color))
     L.append("")
     for b in model["boxes"]:
         nm = cfg["names"].get(b["id"], b["id"])
@@ -610,43 +840,72 @@ def render(model, cfg, width=None, color=False, dead=None, replay=False):
         row = "%s %s" % (_c(pad(nm, 12, True), stc, color), sl)
         inf = "%s/%s" % (b["inflight"] if b["inflight"] is not None else "?",
                          b["max_inflight"] if b["max_inflight"] is not None else "?")
-        row += " · 在飛 %s" % inf
-        if b["serving"] is not None:
-            row += " · 盒自報總載入 %g" % b["serving"]
-            if b["queued"] is not None:
-                row += "(含排隊 %g)" % b["queued"]
-        elif b["reported_age_s"] is None:
-            row += " · 盒自報:從未回報"
+        row += " · 在飛 %s%s" % (inf, _inflight_bar(b["inflight"], b["max_inflight"]))
+        if verbose:
+            if b["serving"] is not None:
+                row += " · 盒自報總載入 %g" % b["serving"]
+                if b["queued"] is not None:
+                    row += "(含排隊 %g)" % b["queued"]
+            elif b["reported_age_s"] is None:
+                row += " · 盒自報:從未回報"
         if b["gate"]:
-            gc = "1;33" if any(w in b["gate"] for w in ("盲", "從未", "關", "問不到")) else "90"
+            # 「待確認」入黃族(DV-R30/OBS-3):退場詞換新句後色調別跟丟 -- 需要盯的黃。
+            gc = "1;33" if any(w in b["gate"] for w in ("盲", "從未", "關", "問不到", "待確認")) else "90"
             row += "\n    禮讓閘:" + _c(b["gate"], gc, color)
             if b.get("gate_ev"):
                 # 拒放原因必須到得了畫面(R3-P3-1):borrow 行要 loopback∧新鮮才出,
                 # 遠端拒放盒的「為什麼」否則永遠 invisible。
                 row += _c("(%s)" % b["gate_ev"], "90", color)
         r2 = []
-        if b["decode_tok_s"] is not None:
-            # 這是「上一個請求」的實測解碼速率:空置盒上它是殘值,不能裸顯成現況(R2-C)
-            if b["serving"] == 0:
-                r2.append("上一單 %g tok/s(盒實測,現空置)" % b["decode_tok_s"])
-            elif b["serving"]:
-                r2.append("生成 %g tok/s(盒實測)" % b["decode_tok_s"])
+        _fresh_now = b["rep_fresh"] and (b["state"] or "").lower() != "down"
+        _busy30 = ((b["serving"] or (b["inflight"] or 0) > 0)
+                   and b["in_hold_window"]
+                   and (b["state"] or "").lower() != "down")
+        if _busy30 and b["tok_disp"] is not None:
+            # F6+R30:busy 盒現速唯一呈現=秒級槽;新鮮原句,持有必帶「取樣 Xs前」
+            # -- 齡是持有態唯一合法語態(主人律:不真壞不標不知道)。
+            if b["tok_fresh"]:
+                r2.append("生成 %g tok/s(盒實測·秒級)" % b["tok_disp"])
             else:
-                # serving 缺欄:None 不准被當成「非 0 = 在忙」而宣稱現行速率(R3-P3-3)
-                r2.append("最近實測 %g tok/s(盒實測,忙閒未知)" % b["decode_tok_s"])
-        if not narrow:
+                r2.append("生成 %g tok/s(盒實測,取樣 %.1fs前)" % (
+                    b["tok_disp"], b["tok_disp_age"]))
+        elif _busy30:
+            # 忙而秒級不可得(真 prefill 首樣前/盒不發秒級):階段即資訊 --
+            # 「本輪已跑 Xs」是 router 自家帳;均值只准具名殘值;退場詞族零出現。
+            r2.append("生成中(本輪已跑 %.1fs)" % b["cur_req_age_s"]
+                      if b["cur_req_age_s"] is not None else "生成中")
+            if b.get("live_bytes_s") is not None:
+                r2.append("轉發 %s" % _fmt_br(b["live_bytes_s"]))
+            if b["decode_tok_s"] is not None:
+                r2.append("上一單均值 %g tok/s(盒實測)" % b["decode_tok_s"])
+        elif b["serving"] == 0 and _fresh_now and b["decode_tok_s"] is not None:
+            # 空置盒的殘值要標「上一單均值」(C-P3 家風,DV-R29 把「均值」二字入句)
+            r2.append("上一單均值 %g tok/s(盒實測,現空置)" % b["decode_tok_s"])
+        elif b["decode_tok_s"] is not None:
+            # serving 缺欄**且無在飛請求**、樣本過舊、或 router 已判 down:三種問不到
+            # (缺欄但在飛=inflight 是忙,L2-P3-1 乙案,落上面生成中分支),
+            # 均值句只准過去式(R3-P3-3;L1b-P2-1 補後兩種 -- 實驗室裡凍結的
+            # 66.6 曾頂著 DOWN 狀態印成現行生成速率)
+            r2.append("最近實測均值 %g tok/s(盒實測,忙閒未知)" % b["decode_tok_s"])
+        if verbose:
+            # F3b(主人令:每個資訊有其存在意義)+ F4:-v 加映贏來的資訊。
             if b["gpu_util_pct"] is not None:
                 r2.append("GPU %d%%" % b["gpu_util_pct"])
             if b["box_uptime_s"] is not None:
                 r2.append("盒上線 %s" % fmt_dur(b["box_uptime_s"]))
+            if b["recent_ttfb_p95_s"] is not None:
+                r2.append("p95 %ss" % b["recent_ttfb_p95_s"])
+            if b.get("live_bytes_s") is not None:
+                r2.append("轉發計數 %s" % _fmt_br(b["live_bytes_s"]))
         if r2:
             row += "\n    " + " · ".join(r2)
         r3 = []
         if b["recent_ttfb_n"] and b["recent_ttfb_avg_s"] is not None:
-            # n>0 卻缺 avg/p95 時不准印 "Nones"(R3-P3-2):缺的欄問號,avg 整個缺就退终身腿
-            p95 = ("%ss" % b["recent_ttfb_p95_s"]) if b["recent_ttfb_p95_s"] is not None else "?"
-            r3.append("近期首字 avg %ss / p95 %s(近 %d 筆)" % (b["recent_ttfb_avg_s"], p95,
-                                                              b["recent_ttfb_n"]))
+            # 主屏只印 avg+柱+p95 退 -v(F4);n>0 卻缺 avg 時不准印 "Nones"(R3-P3-2):
+            # 整個 avg 缺就退終身腿。
+            r3.append("近期首字 avg %ss %s(近 %d 筆)" % (b["recent_ttfb_avg_s"],
+                                                         _ttfb_bar(b["recent_ttfb_avg_s"]),
+                                                         b["recent_ttfb_n"]))
         elif b["avg_ttfb_s"] is not None:
             r3.append("首字終身均值 %ss(含探測;無近期窗欄位=router 較舊)" % b["avg_ttfb_s"])
         if b.get("dreq"):
@@ -658,6 +917,16 @@ def render(model, cfg, width=None, color=False, dead=None, replay=False):
         if r3:
             row += "\n    " + " · ".join(r3)
         L.append(row)
+    # 事件行(F4 找回):最近 3 條,FAILDOWN/恢復/搬遷各自具名時刻。
+    for ev in (model.get("events_log") or [])[-3:]:
+        _lbl = {"down": "DOWN", "up": "恢復", "migrate": "搬遷 ×%d" % (ev.get("n") or 1)}.get(ev.get("kind"))
+        if _lbl is None:
+            continue
+        _nm = cfg["names"].get(ev.get("id"), ev.get("id"))
+        _ts = ev.get("t")
+        _tm = time.strftime("%H:%M:%S", time.localtime(_ts)) if isinstance(_ts, (int, float)) else "?"
+        col_ev = "1;31" if ev.get("kind") == "down" else ("1;33" if ev.get("kind") == "migrate" else "1;32")
+        L.append(_c("  事件 %s %s %s" % (_tm, _nm, _lbl), col_ev, color))
     if model.get("instance") == "changed":
         L.append("")
         L.append(_c("(偵測到 router 實例更換:計數倒退、版本變或 started_at 跳變>5s -- 速率與窗口從頭預熱)", "90", color))
@@ -810,14 +1079,33 @@ def do_diagnose(cfg, full=False):
     out["uptime_s"] = model.get("uptime_s")
     out["status_interval"] = model.get("status_interval")
     out["ledger"] = model.get("ledger")
-    out["tok_s_est"] = model.get("tok_s_est")
+    out["tok_s_est"] = model.get("tok_s_est")         # 估算腿(僅 JSON 判讀,非屏上口徑)
+    out["live_bytes_s"] = model.get("live_bytes_s")   # 即時腿 PLAIN 位元組率(DV-R28/F4)
+    out["hist"] = model.get("hist") or []             # 算力趨勢 ring(判讀用)
+    # 去識別化地圖(DV-R29/L1b-P2-2 改判 P1):事件與盒行同一張 box-A 表 --
+    # 非 --full 預設輸出即貼群求援 artifact,真實盒名不得混入;--full 保留。
+    _alias = {}
+    for _i, _b0 in enumerate(model["boxes"]):
+        _alias[_b0["id"]] = ("box-" + (chr(ord("A") + _i) if _i < 26 else str(_i + 1))) if not full else _b0["id"]
+    _ev_out = []
+    for _ev in (model.get("events_log") or [])[-30:]:
+        if full:
+            _ev_out.append(_ev)
+        else:
+            _ev2 = dict(_ev)
+            if "id" in _ev2:
+                _ev2["id"] = _alias.get(_ev2.get("id"), "box-?")   # 換拍的盒:圖外永不裸出
+            _ev_out.append(_ev2)
+    out["events_log"] = _ev_out
     boxes = []
     for i, b in enumerate(model["boxes"]):
-        disp = ("box-" + (chr(ord("A") + i) if i < 26 else str(i + 1))) if not full else b["id"]
+        disp = _alias[b["id"]]
         row = {"id": disp, "state": b["state"], "inflight": b["inflight"],
                "max_inflight": b["max_inflight"], "serving": b["serving"], "queued": b["queued"],
                "gate": b["gate"], "gate_ev": b.get("gate_ev"), "ext_streak": b["ext_streak"],
                "decode_tok_s": b["decode_tok_s"],
+               "tok_s_now": b.get("tok_s_now"),        # 秒級即時槽(DV-R29/F6,/converged 判讀腿)
+               "live_bytes_s": b.get("live_bytes_s"),
                "gpu_util_pct": b["gpu_util_pct"], "recent_ttfb_n": b["recent_ttfb_n"],
                "recent_ttfb_avg_s": b["recent_ttfb_avg_s"], "recent_ttfb_p95_s": b["recent_ttfb_p95_s"],
                "has_api_key": b["has_api_key"], "loopback": b["loopback"]}
@@ -831,8 +1119,13 @@ def do_diagnose(cfg, full=False):
 # ---------------------------------------------------------------- replay / live / once
 
 def _replay_ticks(path):
-    with open(path, "r", encoding="utf-8") as fh:
-        text = fh.read(10 * 1024 * 1024)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read(10 * 1024 * 1024)
+    except OSError as exc:
+        # L1b-2:缺檔與損壞同門同句級 -- 具名一句、不吐 traceback(對稱律)
+        raise SystemExit("replay 檔讀不進去(開不起來:%s):%s"
+                         % (clean(str(exc))[:80], path))
     try:
         return [json.loads(text)]
     except ValueError:
@@ -854,11 +1147,12 @@ def _tick_prev(model, ts):
     return {"ts": ts, "ver": model.get("router_ver"), "requests": model.get("requests"),
             "started_at": model.get("started_at"),
             "ledger_total": (model.get("ledger") or {}).get("total"),
-            "boxes": [{"id": b["id"], "requests": b.get("box_requests"),
-                       "bytes_out": b.get("bytes_out")} for b in model["boxes"]]}
+            "hist": list(model.get("hist") or [])[-40:],
+            "events_log": list(model.get("events_log") or [])[-30:],
+            "boxes": _persist_boxes(model)}
 
 
-def do_replay(cfg, path, color):
+def do_replay(cfg, path, color, verbose=False):
     ticks = _replay_ticks(path)
     prev = None
     now = time.time()
@@ -867,19 +1161,19 @@ def do_replay(cfg, path, color):
     for i, t in enumerate(ticks):
         model = build(t, prev, base + 2.0 * i)
         prev = _tick_prev(model, base + 2.0 * i)
-    _print_lines(render(model, cfg, color=color, replay=True))
+    _print_lines(render(model, cfg, color=color, replay=True, verbose=verbose))
     print("")
     print("(回放 %d 拍;回放模式不碰網路、不碰操作,重播完就結束)" % len(ticks))
     return 0
 
 
-def do_once(cfg, color):
+def do_once(cfg, color, verbose=False):
     model, dead, _ = _snapshot_state(cfg)
-    _print_lines(render(model or {}, cfg, color=color, dead=dead))
+    _print_lines(render(model or {}, cfg, color=color, dead=dead, verbose=verbose))
     return 0 if dead is None else 2
 
 
-def do_live(cfg, interval, color, watch=None):
+def do_live(cfg, interval, color, verbose=False, watch=None):
     """常駐面板。v0.2.0:VT 讀回確認的終端走「固定框原地重繪」;其餘環境逐字元
     回到 v0.1.4 追加(降級=最壞情況就是今天)。逃生門 `RMON_NO_FRAME=1`:能力
     俱全也自願退回追加(含 v0.1.4 的每拍 2J 節奏)。
@@ -919,7 +1213,8 @@ def do_live(cfg, interval, color, watch=None):
                     foot = "q 離開 · r 立刻刷新 · 窗開值守:" + str(note)
             if frame_on:
                 cols, rows = _term_size()
-                L = render(model or {}, cfg, width=min(cols, 100), color=color, dead=dead)
+                L = render(model or {}, cfg, width=min(cols, 100), color=color, dead=dead,
+                           verbose=verbose)
                 phys = fit_lines(L, cols)
                 phys.append(_clip(foot, cols))
                 if len(phys) > rows:
@@ -942,7 +1237,7 @@ def do_live(cfg, interval, color, watch=None):
                         sys.stdout.flush()
                         frame_on = False   # full_clear 不動:降級不回頭補 2J 閃爍
             else:
-                L = render(model or {}, cfg, color=color, dead=dead)
+                L = render(model or {}, cfg, color=color, dead=dead, verbose=verbose)
                 if full_clear:
                     sys.stdout.write("\x1b[H\x1b[2J")
                 _print_lines(L)
@@ -1015,11 +1310,13 @@ def main(argv=None):
     ap.add_argument("--ascii", action="store_true", help="強制純 ASCII(無色)")
     ap.add_argument("--color", action="store_true", help="強制開色(legacy cmd 會順手開 VT 輸出)")
     ap.add_argument("--interval", type=float, help="live 更新秒數(預設 monitor.json 或 2s)")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="加映詳細列(GPU %%、盒上線時長)——默認面板只留決策欄位(F3b)")
     a = ap.parse_args(argv)
     color = (not a.ascii) and (a.color or _term_ok(False))
     if a.replay:
         cfg = {"host": "-", "port": 0, "mode": "friend", "names": {}, "interval": INTERVAL_DEF}
-        return do_replay(cfg, a.replay, color)
+        return do_replay(cfg, a.replay, color, verbose=a.verbose)
     try:
         cfg = load_cfg()
     except ConfigError as exc:
@@ -1028,8 +1325,8 @@ def main(argv=None):
     if a.cmd == "diagnose":
         return do_diagnose(cfg, full=a.full)
     if a.cmd == "live":
-        return do_live(cfg, a.interval or cfg["interval"], color)
-    return do_once(cfg, color)
+        return do_live(cfg, a.interval or cfg["interval"], color, verbose=a.verbose)
+    return do_once(cfg, color, verbose=a.verbose)
 
 
 if __name__ == "__main__":

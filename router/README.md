@@ -638,16 +638,41 @@ so for an overridden box do NOT treat this number as a blind-window base
 `started_at` / `uptime_s` (a restart is a fact now, not an inference from
 counter rollback).
 Per box, presence-gated extras ride along WHEN the box publishes them (never
-fabricated zeros): `reported.decode_tok_s` -- the box's own measured generation
-speed (Strata's `predicted_per_second` for the last finished request, the
-`/metrics` instant rate where that is the shape), `reported.box_uptime_s`,
+fabricated zeros): the two generation-speed scales live in TWO slots and
+never overwrite each other (DV-R29/F6) -- `reported.tok_s_now`, the box's
+own per-SECOND decode rate (`live.tok_s` from `/metrics`; the only tok/s
+a busy monitor row may show as current), and `reported.decode_tok_s`, the
+box's own per-REQUEST average (Strata's `predicted_per_second` for the
+last finished request -- a history number, monitor-legal only labeled as
+an average) -- `reported.box_uptime_s`,
 `reported.gpu_util_pct` -- plus `stats.bytes_out` (cumulative forwarded
-response bytes: the raw material for a fleet tok/s estimate at bytes/4, the
-same "chars/4" yardstick Strata's own UI labels *estimated*) and the
-`recent_ttfb_avg_s` / `_p95_s` / `_n` window over the last 30 finished
+response bytes -- raw material for a fleet tok/s estimate at bytes/4, a
+model-side number only: rmon's `tok_s_est` travels in the diagnose JSON for
+external judges and left the PANEL with the v1.2.0 caliber ruling, because
+on Claude-shaped SSE the /4 yardstick overstates decode speed ~61x), plus
+`live_bytes` / `live_bytes_s` (per-chunk forwarded-byte counter and the
+poller-window PLAIN byte rate -- a relay that never parses the stream speaks
+bytes and labels them as bytes; token truth is `reported.tok_s_now` for
+what a busy box is doing NOW, `reported.decode_tok_s` for the last
+finished request),
+and the `recent_ttfb_avg_s` / `_p95_s` / `_n` window over the last 30 finished
 requests (true per-request sampling -- none of the bias a monitor's own
 polling of `last_ttfb` carries). All of it is read-side only: the placement
 ledger and the accounting identity are untouched.
+For `tok_s_now` the poll stays cheap by design (DV-R29/F6): a busy box
+whose primary status path already carried the instant rate pays zero extra
+probes; a busy box whose primary did not gets one best-effort probe of
+EACH status path not yet tried this tick (one that already answered --
+200, 404 or timeout -- is a closed case; exactly ONE on the default
+two-path config, and never more traffic than the full-concurrent model
+the round rejected -- the arity and no-reprobe locks pin the budget) -- each hop fills ONLY the `tok_s_now` slot, obeys
+the same finite-number law as the primary's own gate, and carries zero
+health weight (a refused hop leaves the slot absent: blind, not dead, and
+the primary stays the health verdict's source). Idle boxes never pay
+these probes. Version skew is honest on both sides: an older router simply publishes
+no `tok_s_now` (the new panel then says the box reports no per-second
+rate), and a panel that predates the slot shows exactly what it showed
+before -- the slot is additive, no version handshake.
 
 **Startup refuses a half-configured file.** A `REPLACE-WITH-` placeholder (box
 keys, global key, or `control_token`), a key
@@ -890,7 +915,7 @@ waits for the limiter.
 ## Tests
 
 ```powershell
-python smoke_test.py     # 667 checks (the run's footer prints the live count); needs loopback
+python smoke_test.py     # 699 checks (the run's footer prints the live count); needs loopback
 ```
 
 A naming house-rule, so labels and versions don't drift: `DV-RNN` names
