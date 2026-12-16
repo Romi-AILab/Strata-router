@@ -5,7 +5,7 @@ internal review ROUND and `DV-fixNN` names the commit that lands that
 round's harvest -- neither is ever a release version, and rehearsals of a
 release never get a tag.
 
-## v1.2.0 -- 2026-12-15
+## v1.2.0 -- 2026-12-16
 
 Five things a user can feel. The router now runs on macOS -- including a
 Mac with no local compute, where every call goes out over ports to your
