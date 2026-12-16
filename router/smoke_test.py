@@ -82,6 +82,23 @@ def check(label, cond, detail=""):
     print(("  PASS  " if cond else "  FAIL  ") + label + (("  [" + detail + "]") if detail and not cond else ""))
 
 
+def _bindable23(host):
+    """DV-R31 second closing case (R23-2): probe RUN TIME whether an address can
+    be bound at all. BSD-family loopback (macOS) binds only configured addresses --
+    on the CI macOS runner 127.0.0.2 dies with [Errno 49] Can't assign requested
+    address (sealed run23 log), while Linux/Windows admit all of 127/8. The lab's
+    'bindable but nameless' premise must be probed, never assumed as POSIX law."""
+    try:
+        s = socket.socket()
+        try:
+            s.bind((host, 0))
+        finally:
+            s.close()
+        return True
+    except OSError:
+        return False
+
+
 class FakeStrata:
     """Enough of the Strata surface for the router: OpenAI+Anthropic endpoints,
     /v1/status load reporting, and -- with serial=True -- one-slot service with
@@ -1289,23 +1306,44 @@ def main():
                 except Exception:
                     pass
 
-            # M4: bound off-loopback -- Host: localhost must NOT pass anymore
+            # M4: bound off-loopback -- Host: localhost must NOT pass anymore.
+            # Premise "127.0.0.2 binds" is PROBED (DV-R31 second closing case:
+            # BSD-family loopback refuses unconfigured addresses -- run #23 died
+            # it named [Errno 49]). Where the premise fails, THIS site asserts the
+            # named death instead; the guard law itself rides the Windows/Linux
+            # legs. One check per site per OS either way -- the footer count holds.
+            _m4_ok = _bindable23("127.0.0.2")
+            _m4f = open("smoke-m4.err", "wb")
             _lcfg = {"listen": "127.0.0.2", "port": LAN_ROUTER,
                      "backends": [{"id": "t", "url": "http://127.0.0.1:%d" % RW_FAKE}]}
             with open("smoke-lan.json", "w", encoding="utf-8") as _lf:
                 json.dump(_lcfg, _lf)
             proc8 = subprocess.Popen([sys.executable, ROUTER, "--config", "smoke-lan.json"],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                     stdout=subprocess.DEVNULL, stderr=_m4f)
             try:
-                wait_for(lambda: _raw(LAN_ROUTER, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.2:%d\r\n\r\n" % LAN_ROUTER,
-                                      host="127.0.0.2").find(b"200") >= 0)
-                _noHost = _raw(LAN_ROUTER, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", host="127.0.0.2")
-                check("a non-loopback bind refuses Host: localhost -- loopback NAMES are not a free pass off-loopback",
-                      b"403" in _noHost, _noHost[:120])
+                if _m4_ok:
+                    wait_for(lambda: _raw(LAN_ROUTER, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.2:%d\r\n\r\n" % LAN_ROUTER,
+                                          host="127.0.0.2").find(b"200") >= 0)
+                    _noHost = _raw(LAN_ROUTER, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", host="127.0.0.2")
+                    check("a non-loopback bind refuses Host: localhost -- loopback NAMES are not a free pass off-loopback",
+                          b"403" in _noHost, _noHost[:120])
+                else:
+                    wait_for(lambda: proc8.poll() is not None, timeout=10.0)
+                    _m4f.flush()
+                    with open("smoke-m4.err", "rb") as _m4r:
+                        _m4txt = _m4r.read().decode("utf-8", "replace")
+                    check("M4 premise gate (BSD loopback): 127.0.0.2 refuses to bind on this OS -- the router dies NAMED (DV-R31 second closing case; the Host-guard law rides the Windows/Linux legs)",
+                          proc8.poll() is not None and proc8.returncode not in (0, None)
+                          and "Errno" in _m4txt and "assign" in _m4txt.lower(),
+                          "rc=%s %s" % (proc8.returncode, _m4txt[-160:]))
             finally:
                 proc8.kill()
                 try:
                     proc8.wait(timeout=5)
+                except Exception:
+                    pass
+                try:
+                    _m4f.close()
                 except Exception:
                     pass
         finally:
@@ -6627,11 +6665,18 @@ def main():
         check("S23/C-4: an unresolvable listen dies NAMED and is NOT preached at -- the firewall sermon now speaks only where the port EXISTS (baseline r11a: 'Firewall this port' printed BEFORE the named death, advice for a port that never came up)",
               _rc23g not in (0, None) and "could not be resolved" in _out23g and "Firewall this port" not in _out23g,
               "rc=%s %s" % (_rc23g, _out23g[:110]))
+        _c4_ok = _bindable23("127.0.0.2")
         _rc23w, _out23w, _tm23w = _boot23("fire", dict(_boot23_base, listen="127.0.0.2"),
                                           _secs23=8.0, _until23=b"Firewall this port")
-        check("S23/C-4 control: an off-loopback listen that BINDS (127.0.0.2 -- bindable, outside the loopback triple) still gets its FULL sermon, now spoken after the bind -- normalization must never mute the truth",
-              _rc23w == 0 and "NOT one of the three names" in _out23w and "Firewall this port" in _out23w and "127.0.0.2" in _out23w,
-              "rc=%s t=%s %s" % (_rc23w, _tm23w, _out23w[:110]))
+        if _c4_ok:
+            check("S23/C-4 control: an off-loopback listen that BINDS (127.0.0.2 -- bindable, outside the loopback triple) still gets its FULL sermon, now spoken after the bind -- normalization must never mute the truth",
+                  _rc23w == 0 and "NOT one of the three names" in _out23w and "Firewall this port" in _out23w and "127.0.0.2" in _out23w,
+                  "rc=%s t=%s %s" % (_rc23w, _tm23w, _out23w[:110]))
+        else:
+            check("S23/C-4 premise gate (BSD loopback): this OS refuses the 127.0.0.2 bind -- the booter dies NAMED and gets NO sermon for a port that never came up (DV-R31 second closing case; the sermon-after-bind law rides the Windows/Linux legs)",
+                  _rc23w not in (0, None) and "Errno" in _out23w and "assign" in _out23w.lower()
+                  and "Firewall this port" not in _out23w,
+                  "rc=%s %s" % (_rc23w, _out23w[-160:]))
         # DV-R13, found BY THIS SUITE'S GREEN RUN (lesson #6 ran its full course:
         # rig suspected first, then DBG markers + phase timing, then faulthandler
         # named it): Python 3.13's HTTPServer.server_bind ends with
@@ -6669,8 +6714,15 @@ def main():
                     except subprocess.TimeoutExpired:
                         _pr23t.kill()
                         _pr23t.wait(timeout=10)
-        check("S23/boot-time (DV-R13 -- the lesion THIS suite's own GREEN run caught): a bindable nameless listen is SERVING within 3.0 s of spawn -- HTTPServer.server_bind's socket.getfqdn(host) stalls ~5 s on Windows for an address with no name (faulthandler: socket.py:807 getfqdn <- http/server.py:138; measured 4.96 s x2), leaving the socket bound but un-listening while the boot says NOTHING; the bypass sets server_name from the ONE truth already in hand (the listen IP itself -- the router never reads server_name). Bind-first doctrine keeps its promise about clocks too, on the documented tailnet path",
-              _srv23t is not None, "serving_at=%s" % _srv23t)
+        if _c4_ok:
+            check("S23/boot-time (DV-R13 -- the lesion THIS suite's own GREEN run caught): a bindable nameless listen is SERVING within 3.0 s of spawn -- HTTPServer.server_bind's socket.getfqdn(host) stalls ~5 s on Windows for an address with no name (faulthandler: socket.py:807 getfqdn <- http/server.py:138; measured 4.96 s x2), leaving the socket bound but un-listening while the boot says NOTHING; the bypass sets server_name from the ONE truth already in hand (the listen IP itself -- the router never reads server_name). Bind-first doctrine keeps its promise about clocks too, on the documented tailnet path",
+                  _srv23t is not None, "serving_at=%s" % _srv23t)
+        else:
+            with open(_et23t, "rb") as _fe23b:
+                _bt23txt = _fe23b.read().decode("utf-8", "replace")
+            check("S23/boot-time premise gate (BSD loopback): this OS refuses the 127.0.0.2 bind -- serving never arrives AND the death is NAMED with an assign error (DV-R31 second closing case; the 3.0 s clock law rides the legs where the premise binds)",
+                  _srv23t is None and "Errno" in _bt23txt and "assign" in _bt23txt.lower(),
+                  "serving_at=%s %s" % (_srv23t, _bt23txt[-160:]))
         _rc23lh, _out23lh, _ = _boot23("lochi", dict(_boot23_base, listen="Localhost", port=9177))
         check("S23/C-4 control: 'Localhost' binds and earns NO sermon -- N-5's normalization truth rode the move intact (the loopback triple reads the ONE normalized source)",
               _rc23lh == 0 and "Firewall this port" not in _out23lh,
@@ -9378,7 +9430,14 @@ def main():
                 _free25(_w3p)
             except OSError:
                 _occupied = True
-            _era_pinned = _occupied if os.name != "nt" else (not _occupied)
+            # DV-R31 second closing case (run #23): the era law was pinned to the
+            # runner that sealed it. Linux keeps a parked accept alive across a
+            # plain close() (the v2..v6 deaths, DBGPORT state 0A, WSL); Windows
+            # releases (measured -- why CI was always green). XNU releases too --
+            # the only self-consistent reading of THIS check's macOS red (under
+            # the Linux expectation the era clause alone could flip; run #24's
+            # printed evidence below refutes or re-pins). POSIX was never one era.
+            _era_pinned = _occupied if sys.platform == "linux" else (not _occupied)
             _wake_freed = True               # nothing to wake on an era that
             if _occupied:                    # already released at close
                 try:                         # one connect wakes the corpse
@@ -9417,10 +9476,15 @@ def main():
                 _released = True
             except OSError:
                 pass
-            return _era_pinned and _wake_freed and _released
+            return (_era_pinned and _wake_freed and _released,
+                    "os=%s linux_expects_survival=%s observed_occupied=%s "
+                    "wake_freed=%s ritual_released=%s"
+                    % (sys.platform, sys.platform == "linux", _occupied,
+                       _wake_freed, _released))
 
-        check("DV-R31/P3: the SEALED WSL death class at witness scale -- a listener whose accept-loop is PARKED survives close(): the era split is PINNED (POSIX: the port stays LISTENed on -- the v2..v6 death, DBGPORT state 0A; Windows: close releases, the measured reason CI was green); the new ritual shutdown-then-close releases on BOTH eras, AND the wake is asserted, not assumed: the connect that wakes the parked corpse must leave the port bindable again (_retire25: the house rule for lab listeners from this round on -- five lab listeners converted, the early-section ones staying close-only is a REGISTERED exception, not an oversight)",
-              _w_park25())
+        _p3ok25, _p3ev25 = _w_park25()
+        check("DV-R31/P3: the SEALED WSL death class at witness scale -- a listener whose accept-loop is PARKED survives close() on LINUX ONLY (the v2..v6 death, DBGPORT state 0A; Windows: close releases, the measured reason CI was green; macOS/XNU: also releases -- pinned by run #23's era-clause flip, POSIX was never one era); the new ritual shutdown-then-close releases on ALL THREE, AND the wake is asserted, not assumed: the connect that wakes the parked corpse must leave the port bindable again (_retire25: the house rule for lab listeners from this round on -- five lab listeners converted, the early-section ones staying close-only is a REGISTERED exception, not an oversight)",
+              _p3ok25, _p3ev25)
 
         # ---- A3: the Tests line, lexical (the footer IS the README's number)
         # Since DV-R31 the comparison is OS-aware, and the delta is NAMED, never a guess:

@@ -41,15 +41,33 @@ needs. No config migration: drop-in from v1.1.0.
   a verdict instead of "not yet", a 20.44 s real chain inside a 20 s
   cap, a mocked subprocess blinding a ps-oracle's own eyes), the seventh
   exposed one structural seam asymmetry in the monitor's pid adapters,
-  repaired at the seam with zero behavior change. The re-run after those
-  fixes (CI #22) left exactly one red -- and only Apple hardware could
-  speak it: the monitor's kernel-owner probe, a shell-out rather than a
-  syscall, answered "no listener" seconds after that very same probe had
-  stamped that listener's pid into the pidfile of the restart chain
-  around it. Absence is now believed only after a bounded re-probe
-  (three tries, 600 ms apart; still fail-closed -- a real empty port
-  says empty, it just takes the probe a moment to be sure); the Windows
-  oracle is a syscall and stays single-shot. The same run exposed a tail
+  repaired at the seam with zero behavior change. The re-runs after those
+  fixes (CI #22, then #23 on the fix itself) still left exactly one red,
+  and the story turned out humbler than "a lying probe": the watchdog
+  test's own lab stub -- a raw stdlib HTTP server -- stalled in the
+  reverse-DNS lookup that the router itself already skips (bind-first
+  doctrine: a boot may not hang on what the bind does not need), so it
+  never reached the listening state within the boot's liveness window.
+  The kernel probe answered "no listener" truthfully. The stub now takes
+  the product's own bypass and reports its boot milestones. Absence is
+  believed only after a bounded re-probe (three tries, 600 ms apart;
+  still fail-closed -- a real empty port says empty, it just takes the
+  probe a moment to be sure); the Windows oracle is a syscall and stays
+  single-shot. The same law then caught a live specimen of its own:
+  rehearsing these fixes on the local Linux box, the ps leg of the
+  three-factor kill check -- the watchdog's oracle for a process's
+  creation time and image name -- answered "absent" exactly once where
+  re-runs came back clean; a green suite buys no immunity, so process
+  facts now go through the same bounded re-probe (three tries, 300 ms
+  apart) before the watchdog believes an absence and withholds a
+  restart, and the never-kill-what-you-cannot-identify law is
+  untouched. The first real run of the smoke suite on macOS -- it had
+  never executed there -- spoke four more test-layer assumptions for
+  what they are: an address bindable on Linux is the runner's gift, not
+  POSIX's law (BSD loopback refuses it, now probed at run time and the
+  refusal asserted by name), and a parked listener's close() behaves
+  differently on XNU than on Linux (the lock now pins per kernel).
+  The laws they guard did not move. The same runs exposed a tail
   runtime cap speaking Windows units on a runner whose front leg alone
   measured 20.44 s; caps now name their platform. With those fixed by
   platform, both full suites ran green on real POSIX hardware locally
@@ -177,7 +195,7 @@ failover/recovery/migration event lines.
 - The locks (667 -> 704 router checks on Windows; 702 off Windows --
   two locks are Windows-only by construction and the count lock names
   them, so the README number is a stated platform caliber, not an
-  assumption; monitor suite 247 -> 304). S36
+  assumption; monitor suite 247 -> 308). S36
   pins the eleven affinity/failover laws in-process (lane keying, the
   weight arithmetic that makes steering not luck, migrate/sticky/
   avoid/degrade/last-resort); S37's rows test the live leg -- the

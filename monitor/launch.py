@@ -130,6 +130,29 @@ def _image_name_posix(pid):
     return _ps_out(["ps", "-o", "comm=", "-p"], pid)
 
 
+# DV-R31 收尾段第二案 N-5(活體标本:封存 D:/strata-r31-wsl/rehearsal_r30/
+# canary_probes_wsl3123.txt -- WSL 3.12.3 上 v11 全綠之後 TestPosixOracles
+# 間歇翻車一發,同令重燒 3x 俱 OK):ps 與 run #22 的 lsof 同族,都是 shell-out
+# 型內核查詢,會間歇失明。三因子鏈(_pid_matches_posix)以 ps 腿為全部 oracle,
+# 一發失明 = 值守重啟拒發 -- 方向仍 fail-closed(零誤殺),但該救的救不了。
+# 律照抄 _port_owner_posix_bounded:查無之前有界重探,探到即返,永不造真。
+_PS_FACT_TRIES = 3       # 3 發封頂:相信「查無」之前最多再問兩次
+_PS_FACT_GAP = 0.3       # 最壞尾 = 3*ps timeout(5s) + 2*GAP ≈ 15.6s,值守可容忍
+
+
+def _ps_fact_bounded(read, pid):
+    """ps 族事實的有界探詢(語法同 _port_owner_posix_bounded):探到即回;
+    全數查無 -> None(三因子拒殺語意原樣不動,重探只把假陰性轉成事實);
+    睡只在兩發之間,不在定讞之後。"""
+    for i in range(_PS_FACT_TRIES):
+        got = read(pid)
+        if got is not None:
+            return got
+        if i + 1 < _PS_FACT_TRIES:
+            time.sleep(_PS_FACT_GAP)
+    return None
+
+
 def _pid_matches_posix(rec):
     """三因子 POSIX 版:活著 ∧ 建立時間在容差內 ∧ 映像名 python*。
     任何一環缺/不符 => False(拒殺) -- 殺無赦禁令不隨平台鬆綁。
@@ -378,7 +401,7 @@ def pid_alive(pid):
 def get_created(pid):
     """進程建立時間(FILETIME int);拿不到回 None(舊格式兼容用)。"""
     if not ON_NT:
-        return _get_created_posix(pid)
+        return _ps_fact_bounded(_get_created_posix, pid)   # N-5:查無前先有界重探
     if not isinstance(pid, int) or pid <= 0:
         return None
     h = _open_process(pid)
@@ -404,7 +427,7 @@ def get_created(pid):
 
 def image_name(pid):
     if not ON_NT:
-        return _image_name_posix(pid)
+        return _ps_fact_bounded(_image_name_posix, pid)    # N-5:同族同律
     if not isinstance(pid, int) or pid <= 0:
         return None
     h = _open_process(pid)

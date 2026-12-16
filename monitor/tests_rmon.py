@@ -1416,9 +1416,9 @@ class TestPosixOracles(unittest.TestCase):         # DV-R28/F1:posix 孿生的�
         p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
             self.assertTrue(launch._pid_alive_posix(p.pid))
-            created = launch._get_created_posix(p.pid)
+            created = launch.get_created(p.pid)             # 公共件(N-5:捕獲面同受有界保護)
             self.assertIsInstance(created, int)
-            img = launch._image_name_posix(p.pid)
+            img = launch.image_name(p.pid)                  # 公共件(同上)
             self.assertTrue((img or "").lower().find("python") >= 0, repr(img))
             self.assertTrue(launch._pid_matches_posix({"pid": p.pid, "created": created}))
             self.assertFalse(launch._pid_matches_posix(
@@ -1513,6 +1513,88 @@ class TestPortOwnerProbeBounded(unittest.TestCase):
                          "sleep 只准活在有界探詢裡;混進入口=NT 路徑被拖睡")
         self.assertIn("time.sleep(_OWNER_POSIX_GAP)",
                       inspect.getsource(launch._port_owner_posix_bounded))
+
+
+class TestPsFactBounded(unittest.TestCase):
+    """DV-R31 收尾段第二案 N-5(活體標本:封存 D:/strata-r31-wsl/rehearsal_r30/
+    canary_probes_wsl3123.txt -- v11 全綠之後,WSL 3.12.3 上
+    TestPosixOracles.test_created_and_matches_on_real_child 間歇翻車一發
+    (tests_rmon.py:1423 三因子拒配),同命令重燒 3x 俱 OK = 間歇性坐實)。
+    這是「shell-out 內核查詢間歇失明」家族(run #22 lsof 案同族)在 ps 腿上的
+    第一次活體標本。三因子鏈(_pid_matches_posix)以 ps 為全部 oracle:一發
+    失明 = 守活重啟拒發 = 復原能力被 flake 劫持(方向仍 fail-closed,誤殺
+    機率為零,但該救的救不了)。律照抄:ps 族查無之前必須有界重探,探到即返,
+    永不造真。公共件 get_created/image_name 的 POSIX 分支改道孿生,單發語法
+    保留在私有件(--test_image_name/test_get_created 舊鎖照燒)。patch ON_NT
+    雙平台俱燒。"""
+
+    def setUp(self):
+        self._saved = {k: getattr(launch, k) for k in
+                       ("ON_NT", "_get_created_posix", "_image_name_posix", "time")}
+        self.calls = []
+        self.sleeps = []
+        outer = self
+
+        class _T:                      # 只餵 sleep:睡了幾次、每次多久,全留影
+            @staticmethod
+            def sleep(s):
+                outer.sleeps.append(s)
+        launch.time = _T
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(launch, k, v)
+
+    def test_created_retries_until_it_hits(self):
+        seq = [None, 1700000000]                 # 第一發 = N-5 形失明
+
+        def read(pid):
+            self.calls.append(pid)
+            return seq.pop(0)
+        launch.ON_NT = False
+        launch._get_created_posix = read
+        self.assertEqual(launch.get_created(4242), 1700000000,
+                         "查無一發定讞 -- ps 單發照樣劫持三因子鏈(N-5 形)")
+        self.assertEqual(self.calls, [4242, 4242])
+        self.assertEqual(self.sleeps, [launch._PS_FACT_GAP])
+
+    def test_image_retries_until_it_hits(self):
+        seq = [None, "python3.12"]
+
+        def read(pid):
+            self.calls.append(pid)
+            return seq.pop(0)
+        launch.ON_NT = False
+        launch._image_name_posix = read
+        self.assertEqual(launch.image_name(4243), "python3.12",
+                         "映像名查無一發定讞 -- 同族同律")
+        self.assertEqual(self.calls, [4243, 4243])
+        self.assertEqual(self.sleeps, [launch._PS_FACT_GAP])
+
+    def test_ps_fact_bounded_honest(self):
+        def read(pid):
+            self.calls.append(pid)
+            return None
+        launch.ON_NT = False
+        launch._get_created_posix = read
+        launch._image_name_posix = read
+        self.assertIsNone(launch.get_created(4244), "重探不得造真(拒殺語意原樣)")
+        self.assertIsNone(launch.image_name(4245), "重探不得造真")
+        self.assertEqual(len(self.calls), 2 * launch._PS_FACT_TRIES,
+                         "探詢必須恰有界:無界=凍拍的幫凶,少發=少信")
+        self.assertEqual(len(self.sleeps), 2 * (launch._PS_FACT_TRIES - 1),
+                         "最後一發之後不許再睡(睡在定讞之後 = 白賠)")
+
+    def test_ps_family_seams_route_through_bounded(self):
+        import inspect
+        for seam in ("get_created", "image_name"):
+            src = inspect.getsource(getattr(launch, seam))
+            self.assertIn("_ps_fact_bounded(", src,
+                          seam + " POSIX 分支繞過有界孿生 = 修復只是註解")
+            self.assertNotIn("time.sleep", src,
+                             "sleep 只准活在有界探詢裡,公共縫不沾")
+        self.assertIn("time.sleep(_PS_FACT_GAP)",
+                      inspect.getsource(launch._ps_fact_bounded))
 
 
 class TestLedger(unittest.TestCase):
@@ -3757,10 +3839,17 @@ class TestWatchdogCanary(unittest.TestCase):
                 "names": {}, "interval": 0.5}
 
     def _stub_router(self, life):
-        """真「router」桩:bind 本 port 回 /healthz;WD_STUB_LIFE 秒後自滅(零 kill)。"""
+        """真「router」桩:bind 本 port 回 /healthz;life 秒後自滅(零 kill)。
+        bind-first 家法(DV-R13 已判、DV-R31 收尾段第二案 R23-1 兌現):
+        HTTPServer.server_bind 在 bind 後、listen 前插 socket.getfqdn --
+        反向查詢在 Apple runner 上曾卡死超過 20s 健康窗(樁活、端口未 LISTEN)。
+        樁自此與產品同法(router.py 旁路),並由 stderr 留 boot 痕跡。"""
         with io.open(os.path.join(self.rdir, "router.py"), "w", encoding="utf-8") as fh:
             fh.write(
-                "import http.server, json, os, threading\n"
+                "import http.server, json, os, socketserver, sys, threading\n"
+                "def _m(t):\n"
+                "    sys.stderr.write('STUB %s\\n' % t); sys.stderr.flush()\n"
+                "_m('alive')\n"
                 "class H(http.server.BaseHTTPRequestHandler):\n"
                 "    def do_GET(self):\n"
                 "        b = json.dumps({'version': '9.9.9-canary'}).encode()\n"
@@ -3770,11 +3859,47 @@ class TestWatchdogCanary(unittest.TestCase):
                 "        self.wfile.write(b)\n"
                 "    def log_message(self, *a):\n"
                 "        pass\n"
-                "srv = http.server.HTTPServer(('127.0.0.1', int(os.environ['WD_STUB_PORT'])), H)\n"
+                "class Srv(http.server.HTTPServer):\n"
+                "    def server_bind(self):\n"
+                "        socketserver.TCPServer.server_bind(self)\n"
+                "        _m('bound')\n"
+                "        self.server_name = str(self.server_address[0])\n"
+                "        self.server_port = int(self.server_address[1])\n"
+                "srv = Srv(('127.0.0.1', int(os.environ['WD_STUB_PORT'])), H)\n"
+                "_m('listening')\n"
                 "life = float(os.environ.get('WD_STUB_LIFE', '0'))\n"
                 "if life > 0:\n"
                 "    threading.Timer(life, srv.shutdown).start()\n"
                 "srv.serve_forever()\n")
+
+    def _witness(self, rec):
+        """判詞必附見證(DV-R31 收尾段第二案 R23-1):埠主查詢與血統檔不一致的
+        那一刻,把 kernel 的雙面回答(lsof LISTEN 過濾/不過濾)、進程狀態、
+        子stderr 尾全部釘進失敗訊息 -- 下次紅不需要再猜。"""
+        out = []
+        def _run(args):
+            try:
+                r = subprocess.run(args, capture_output=True, text=True, timeout=10)
+                return "rc=%d out=%r err=%r" % (
+                    r.returncode, (r.stdout or "")[-160:], (r.stderr or "")[-160:])
+            except Exception as e:
+                return "EXC %r" % (e,)
+        out.append("lsof LISTEN: " + _run(["lsof", "-nP", "-iTCP:%d" % self.port,
+                                          "-sTCP:LISTEN", "-t"]))
+        out.append("lsof ANY:    " + _run(["lsof", "-nP", "-iTCP:%d" % self.port]))
+        if rec and rec.get("pid") and os.name != "nt":
+            out.append("ps: " + _run(["ps", "-o", "stat=,etime=,command=",
+                                      "-p", str(rec["pid"])]))
+        out.append("healthz now: %r" % (launch.healthz_local(self.port),))
+        try:
+            with io.open(launch.logfile(), "rb") as fh:
+                fh.seek(0, 2)
+                fh.seek(max(0, fh.tell() - 400))
+                out.append("router.log tail: " +
+                           fh.read().decode("utf-8", "replace")[-400:])
+        except Exception as e:
+            out.append("router.log: EXC %r" % (e,))
+        return "\n".join(out)
 
     def test_canary_crash_full_chain_real_spawn(self):
         """crash 態全流程真相:死記錄+空端口 -> 兩段武裝 -> 真 spawn -> kernel 埠主
@@ -3814,7 +3939,10 @@ class TestWatchdogCanary(unittest.TestCase):
             self.assertIsNotNone(rec, "埠主==自家子應蓋檔:%s" % err.getvalue())
             self.assertEqual(rec["target"], "127.0.0.1:%d" % self.port)
             self.assertTrue(launch.pid_alive(rec["pid"]))
-            self.assertEqual(launch.port_owner_pid(self.port), rec["pid"])  # kernel 身分
+            _own = launch.port_owner_pid(self.port)  # kernel 身分
+            if _own != rec["pid"]:
+                self.fail("埠主 %r != 血統 %r --\n%s" % (
+                    _own, rec["pid"], self._witness(rec)))
             self.assertEqual(hw.w.attempts, 1)
         finally:
             buf = io.StringIO()
